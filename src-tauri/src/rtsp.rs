@@ -1397,6 +1397,25 @@ fn parse_interleaved(transport: &str) -> Option<(u8, u8)> {
     None
 }
 
+/// Remove H.264/H.265 emulation prevention bytes (`00 00 03` → `00 00`).
+fn unescape_nal(nal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nal.len());
+    let mut zeros = 0usize;
+    for &byte in nal {
+        if zeros >= 2 && byte == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        out.push(byte);
+        if byte == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
 fn sdp(did: &str, params: &CodecParameters, local_ip: Option<IpAddr>) -> String {
     let origin = local_ip.map(|ip| ip.to_string()).unwrap_or_else(|| "0.0.0.0".to_string());
     let header = format!(
@@ -1427,13 +1446,15 @@ fn sdp(did: &str, params: &CodecParameters, local_ip: Option<IpAddr>) -> String 
             let vps = STANDARD.encode(params.vps.as_deref().unwrap_or(&[]));
             let sps = STANDARD.encode(&params.sps);
             let pps = STANDARD.encode(&params.pps);
-            // RFC 7798 fmtp: profile/tier/level from the HEVC SPS profile_tier_level.
-            let extra = if params.sps.len() >= 15 {
+            // RFC 7798 fmtp: profile/tier/level from the HEVC SPS
+            // profile_tier_level (after removing emulation prevention bytes).
+            let unescaped = unescape_nal(&params.sps);
+            let extra = if unescaped.len() >= 15 {
                 format!(
                     ";profile-id={};tier-flag={};level-id={}",
-                    params.sps[3] & 0x1f,
-                    (params.sps[3] >> 5) & 1,
-                    params.sps[14]
+                    unescaped[3] & 0x1f,
+                    (unescaped[3] >> 5) & 1,
+                    unescaped[14]
                 )
             } else {
                 String::new()
@@ -1800,9 +1821,11 @@ mod tests {
 
     #[test]
     fn hevc_sdp_uses_h265_and_sprop_parameters() {
-        let mut sps = vec![0x42, 0x01, 0x01, 0x01];
-        sps.extend_from_slice(&[0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x5d]);
-        assert_eq!(sps.len(), 15);
+        // HEVC SPS with emulation prevention bytes (00 00 03) before level_idc.
+        let sps = vec![
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+            0x00, 0x00, 0x03, 0x00, 0x5d,
+        ];
         let params = CodecParameters {
             codec: Codec::Hevc,
             vps: Some(vec![0x40, 0x01]),
@@ -1826,6 +1849,19 @@ mod tests {
         let text = sdp("123456", &short, None);
         assert!(!text.contains("profile-id="));
         assert!(text.contains("c=IN IP4 0.0.0.0"));
+        // Real camera SPS contains emulation prevention bytes before level_idc.
+        let escaped = [
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+            0x00, 0x00, 0x03, 0x00, 0x96, 0xa0,
+        ];
+        let params = CodecParameters {
+            codec: Codec::Hevc,
+            vps: Some(vec![0x40, 0x01]),
+            sps: escaped.to_vec(),
+            pps: vec![0x44, 0x01],
+        };
+        let text = sdp("123456", &params, None);
+        assert!(text.contains("profile-id=1;tier-flag=0;level-id=150"), "{text}");
     }
 
     #[test]
