@@ -17,6 +17,16 @@ path = "src/main.rs"
 required-features = ["desktop"]
 
 [[bin]]
+name = "mijia-headless"
+path = "src/bin/mijia-headless.rs"
+required-features = ["headless"]
+
+[[bin]]
+name = "mijia-rtsp"
+path = "src/bin/mijia-rtsp.rs"
+required-features = ["headless"]
+
+[[bin]]
 name = "mijia-media-probe"
 path = "src/media_probe.rs"
 required-features = ["media-probe"]
@@ -24,6 +34,7 @@ required-features = ["media-probe"]
 [features]
 default = ["desktop"]
 desktop = ["dep:embed-resource", "dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-autostart", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-updater", "dep:semver", "dep:minisign-verify", "dep:zip", "dep:tauri-plugin-wallpaper", "dep:webview2-com", "dep:mijia-plugin-contract", "dep:hidapi"]
+headless = []
 ui-inspect = ["desktop"]
 media-probe = ["ui-inspect", "tauri/custom-protocol"]
 

@@ -50,7 +50,10 @@ pub mod error;
 pub mod fridge;
 pub mod fryer;
 pub mod fryer_control;
+#[cfg(feature = "headless")]
+pub mod headless;
 pub mod history;
+pub mod rtsp;
 mod reading_units;
 pub mod home_cards;
 pub mod home_scenes;

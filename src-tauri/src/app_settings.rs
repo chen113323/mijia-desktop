@@ -46,6 +46,26 @@ impl Default for McpSettings {
         }
     }
 }
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct RtspSettings {
+    pub enabled: bool,
+    pub port: u16,
+    /// `127.0.0.1` = local only, `0.0.0.0` = LAN accessible.
+    pub bind: String,
+    /// `auto` | `sd` | `hd`
+    pub quality: String,
+}
+impl Default for RtspSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 8554,
+            bind: "127.0.0.1".to_string(),
+            quality: "hd".to_string(),
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppSettings {
@@ -55,6 +75,7 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     pub keep_awake: bool,
     pub mcp: McpSettings,
+    pub rtsp: RtspSettings,
 }
 impl Default for AppSettings {
     fn default() -> Self {
@@ -65,6 +86,7 @@ impl Default for AppSettings {
             close_to_tray: true,
             keep_awake: true,
             mcp: McpSettings::default(),
+            rtsp: RtspSettings::default(),
         }
     }
 }
@@ -73,6 +95,13 @@ impl AppSettings {
         if self.version != 1 || self.mcp.local_port < 1024 || self.mcp.excluded_homes.len() > 10000
         {
             return Err(AppError::invalid("应用设置无效。"));
+        }
+        if self.rtsp.port < 1024
+            || self.rtsp.port == self.mcp.local_port
+            || !matches!(self.rtsp.bind.as_str(), "127.0.0.1" | "0.0.0.0")
+            || !matches!(self.rtsp.quality.as_str(), "auto" | "sd" | "hd")
+        {
+            return Err(AppError::invalid("RTSP 串流设置无效。"));
         }
         let mut identities = std::collections::HashSet::new();
         for home in &self.mcp.excluded_homes {
@@ -125,7 +154,7 @@ impl Store {
         archive_retired_memory(&root)?;
         Self::open(root.join("app-settings-v1.json"))
     }
-    pub(crate) fn open(path: PathBuf) -> Result<Self> {
+    pub fn open(path: PathBuf) -> Result<Self> {
         let desktop_path = path.with_file_name("desktop-options-v1.json");
         let saved_desktop = match std::fs::read(&desktop_path) {
             Ok(bytes) => {
@@ -388,6 +417,32 @@ mod tests {
         assert!(reopened.desktop_options().monitor_separate_window);
         assert!(reopened.desktop_options().monitor_split_lenses);
         assert!(reopened.desktop_options().silent_autostart);
+    }
+    #[test]
+    fn rtsp_settings_are_backward_compatible_and_validated() {
+        let legacy: AppSettings = serde_json::from_value(serde_json::json!({"version":1})).unwrap();
+        assert_eq!(legacy.rtsp, RtspSettings::default());
+        assert!(!legacy.rtsp.enabled && legacy.rtsp.port == 8554);
+        assert_eq!(legacy.rtsp.bind, "127.0.0.1");
+        assert_eq!(legacy.rtsp.quality, "hd");
+        legacy.validate().unwrap();
+        let mut bad_port = AppSettings::default();
+        bad_port.rtsp.port = 80;
+        assert!(bad_port.validate().is_err());
+        let mut clash = AppSettings::default();
+        clash.rtsp.port = clash.mcp.local_port;
+        assert!(clash.validate().is_err());
+        let mut bad_bind = AppSettings::default();
+        bad_bind.rtsp.bind = "192.168.1.2".into();
+        assert!(bad_bind.validate().is_err());
+        let mut bad_quality = AppSettings::default();
+        bad_quality.rtsp.quality = "4k".into();
+        assert!(bad_quality.validate().is_err());
+        let mut enabled = AppSettings::default();
+        enabled.rtsp.enabled = true;
+        enabled.rtsp.bind = "0.0.0.0".into();
+        enabled.rtsp.quality = "sd".into();
+        enabled.validate().unwrap();
     }
     #[test]
     fn retired_memories_are_archived_once_without_changing_other_preferences() {

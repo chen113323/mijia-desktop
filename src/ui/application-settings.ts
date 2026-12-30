@@ -229,7 +229,23 @@ export class ApplicationSettingsController{
   startup.append(home);
   background.append(this.toggle('app-close-tray','关闭后在后台运行',settings.closeToTray,value=>this.save(d=>{d.settings.closeToTray=value;}),'关闭窗口后保留托盘图标与后台服务'),
    this.toggle('app-awake','全屏监控时保持唤醒',settings.keepAwake,value=>this.save(d=>{d.settings.keepAwake=value;}),'防止电脑在监控过程中自动休眠'));
-  application.append(settingsGroup('启动',startup),settingsGroup('后台与电源',background));
+  const rtspCard=element('div','settings-card');
+  const rtsp=settings.rtsp;
+  const rtspStatus=data.rtspStatus??{state:'stopped' as const,port:rtsp.port,bind:rtsp.bind,error:null,streams:[]};
+  const rtspBadgeState=rtspStatus.state==='starting'?'stopped':rtspStatus.state;
+  const rtspBadge=statusBadge(rtspStatus.state==='running'?'运行中':rtspStatus.state==='starting'?'启动中':rtspStatus.state==='error'?'未启动':'已关闭','settings-mcp-status',rtspBadgeState,true);
+  const rtspService=this.toggle('rtsp-enabled','RTSP 串流',rtsp.enabled,value=>this.save(d=>{d.settings.rtsp.enabled=value;}),'把已登录账号下的摄像头画面以 RTSP 流提供给 NVR、播放器或智能家居。');
+  rtspService.classList.add('settings-mcp-service');rtspService.insertBefore(rtspBadge,rtspService.lastElementChild);
+  const rtspPort=this.number('rtsp-port','RTSP 端口',rtsp.port,value=>this.save(d=>{d.settings.rtsp.port=value;}));
+  const rtspBind=this.choice('rtsp-bind','访问范围',rtsp.bind,[{value:'127.0.0.1',label:'仅本机'},{value:'0.0.0.0',label:'局域网'}],value=>this.save(d=>{d.settings.rtsp.bind=value as '127.0.0.1'|'0.0.0.0';}),'局域网访问需在 Windows 防火墙放行该端口。');
+  const rtspQuality=this.choice('rtsp-quality','画质',rtsp.quality,[{value:'auto',label:'自动'},{value:'sd',label:'标清'},{value:'hd',label:'高清'}],value=>this.save(d=>{d.settings.rtsp.quality=value as 'auto'|'sd'|'hd';}));
+  const rtspHost=rtsp.bind==='0.0.0.0'?'<本机IP>':'127.0.0.1';
+  const rtspEndpoint=element('div','settings-mcp-endpoint');
+  rtspEndpoint.append(element('span','settings-mcp-address-label','拉流地址'),element('div','settings-mcp-address-value',element('code','settings-mcp-url',`rtsp://${rtspHost}:${rtsp.port}/<摄像头DID>`)));
+  rtspCard.append(rtspService,rtspEndpoint,rtspPort,rtspBind,rtspQuality);
+  if(rtspStatus.error)rtspCard.append(element('p','settings-caption',rtspStatus.error));
+  else if(rtspStatus.state==='running')rtspCard.append(element('p','settings-caption',`正在串流 ${rtspStatus.streams.filter(s=>s.state==='streaming').length} / ${rtspStatus.streams.length} 路摄像头`));
+  application.append(settingsGroup('启动',startup),settingsGroup('后台与电源',background),settingsGroup('RTSP 串流',rtspCard));
    if(this.error)application.append(element('p','settings-caption',this.error));return application;
   }
   const mcp=element('div','settings-mcp-layout'),connection=element('section','settings-card settings-mcp-connection');

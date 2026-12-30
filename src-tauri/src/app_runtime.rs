@@ -18,6 +18,7 @@ pub(crate) mod startup_migration;
 pub struct Runtime {
     pub settings: Arc<Store>,
     pub mcp: Arc<transport::Manager>,
+    pub rtsp: Arc<crate::rtsp::Manager>,
     exiting: AtomicBool,
     pub monitor: AtomicBool,
     pub(crate) detached_monitor: DetachedMonitor,
@@ -77,6 +78,10 @@ impl Runtime {
         tauri::async_runtime::spawn(async move {
             mcp.apply().await;
         });
+        let rtsp = app.state::<Runtime>().rtsp.clone();
+        tauri::async_runtime::spawn(async move {
+            rtsp.apply().await;
+        });
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
             let mut previous: Option<NativeWindowState> = None;
@@ -122,9 +127,11 @@ impl Runtime {
     }
     pub(crate) fn manage(app: &tauri::AppHandle, settings: Arc<Store>, silent_startup: bool) -> Arc<transport::Manager> {
         let mcp = transport::Manager::new(app.clone(), settings.clone());
+        let rtsp = Arc::new(crate::rtsp::Manager::new(settings.clone()));
         app.manage(Self {
             settings,
             mcp: mcp.clone(),
+            rtsp,
             exiting: AtomicBool::new(false),
             monitor: AtomicBool::new(false),
             detached_monitor: DetachedMonitor::default(),
@@ -274,6 +281,7 @@ impl Runtime {
                 plugins.stop_automation();
             }
             rt.mcp.stop().await;
+            rt.rtsp.stop().await;
             crate::camera_mini::shutdown(&app).await;
             rt.detached_monitor.shutdown(&app).await;
             crate::camera_gallery::reset();
@@ -485,7 +493,7 @@ fn tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 pub async fn application_settings(app: tauri::AppHandle) -> Result<Value> {
     let rt = app.state::<Runtime>();
     Ok(
-        json!({"settings":rt.settings.get(),"desktopOptions":rt.settings.desktop_options(),"autostart":app.autolaunch().is_enabled().map_err(crate::app_settings::storage)?,"scope":app.state::<AppState>().account_scope().await.ok(),"mcpStatus":rt.mcp.status(),"update":app.state::<Arc<crate::app_update::Updates>>().status()}),
+        json!({"settings":rt.settings.get(),"desktopOptions":rt.settings.desktop_options(),"autostart":app.autolaunch().is_enabled().map_err(crate::app_settings::storage)?,"scope":app.state::<AppState>().account_scope().await.ok(),"mcpStatus":rt.mcp.status(),"rtspStatus":rt.rtsp.status(),"update":app.state::<Arc<crate::app_update::Updates>>().status()}),
     )
 }
 #[tauri::command]
@@ -534,6 +542,9 @@ pub async fn change_application_settings(
     if before.mcp.excluded_homes != value.mcp.excluded_homes { rt.mcp.engine.stop().await; }
     if before.mcp.enabled != value.mcp.enabled || before.mcp.local_port != value.mcp.local_port {
         rt.mcp.apply().await;
+    }
+    if before.rtsp != value.rtsp {
+        rt.rtsp.apply().await;
     }
     application_settings(app.clone()).await
 }

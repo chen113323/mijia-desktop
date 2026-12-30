@@ -29,7 +29,7 @@ mod legacy;
 mod lan;
 #[cfg(windows)]
 mod network_health;
-mod ts;
+pub(crate) mod ts;
 use crate::{
     cloud::Cloud,
     error::{AppError, CameraDiagnostic, CameraStage, Result},
