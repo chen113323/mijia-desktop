@@ -156,6 +156,7 @@ impl Store {
     }
     pub fn open(path: PathBuf) -> Result<Self> {
         let desktop_path = path.with_file_name("desktop-options-v1.json");
+        let rtsp_path = path.with_file_name(RTSP_FILE);
         let saved_desktop = match std::fs::read(&desktop_path) {
             Ok(bytes) => {
                 // Retire the old key without discarding unrelated settings or accepting unknown ones.
@@ -171,6 +172,9 @@ impl Store {
             Err(error) => return Err(storage(error)),
         };
         let mut desktop = saved_desktop.unwrap_or_default();
+        // RTSP settings live in their own file so `app-settings-v1.json` stays
+        // readable by released clients that reject unknown fields.
+        let saved_rtsp = read_rtsp_file(&rtsp_path);
         let value = if path.exists() {
             if std::fs::metadata(&path).map_err(storage)?.len() > 2 * 1024 * 1024 {
                 return Err(AppError::invalid("应用设置文件过大。"));
@@ -178,8 +182,21 @@ impl Store {
             let bytes = std::fs::read(&path).map_err(storage)?;
             let (mut stored, migrated) = migrate(&bytes)?;
             let old_desktop = take_desktop_options(&mut stored)?;
-            let value: AppSettings = serde_json::from_value(stored).map_err(storage)?;
+            let old_rtsp = take_rtsp_settings(&mut stored);
+            let old_rtsp_present = old_rtsp.is_some();
+            let mut value: AppSettings = serde_json::from_value(stored).map_err(storage)?;
+            let mut write_rtsp = false;
+            if let Some(rtsp) = saved_rtsp {
+                value.rtsp = rtsp;
+            } else if let Some(rtsp) = old_rtsp {
+                value.rtsp = rtsp;
+                write_rtsp = true;
+            }
+            value.rtsp = sanitize_rtsp(value.rtsp, value.mcp.local_port);
             value.validate()?;
+            if write_rtsp {
+                atomic_write(&rtsp_path, &serde_json::to_vec_pretty(&value.rtsp).map_err(storage)?)?;
+            }
             if let (None, Some(options)) = (saved_desktop, old_desktop) {
                 atomic_write(&desktop_path, &serde_json::to_vec_pretty(&options).map_err(storage)?)?;
                 desktop = options;
@@ -190,12 +207,17 @@ impl Store {
                     std::fs::write(&backup, &bytes).map_err(storage)?;
                 }
             }
-            if migrated || old_desktop.is_some() {
-                atomic_write(&path, &serde_json::to_vec_pretty(&value).map_err(storage)?)?;
+            if migrated || old_desktop.is_some() || old_rtsp_present {
+                atomic_write(&path, &settings_json(&value)?)?;
             }
             value
         } else {
-            AppSettings::default()
+            let mut value = AppSettings::default();
+            if let Some(rtsp) = saved_rtsp {
+                value.rtsp = rtsp;
+            }
+            value.rtsp = sanitize_rtsp(value.rtsp, value.mcp.local_port);
+            value
         };
         value.validate()?;
         Ok(Self {
@@ -234,10 +256,11 @@ impl Store {
             let backup=self.path.with_file_name("app-settings-before-all-home-monitor-v1.json");
             if !backup.exists(){std::fs::copy(&self.path,backup).map_err(storage)?;}
         }
-        atomic_write(
-            &self.path,
-            &serde_json::to_vec_pretty(&value).map_err(storage)?,
-        )?;
+        let rtsp_path = self.path.with_file_name(RTSP_FILE);
+        if guard.rtsp != value.rtsp || !rtsp_path.exists() {
+            atomic_write(&rtsp_path, &serde_json::to_vec_pretty(&value.rtsp).map_err(storage)?)?;
+        }
+        atomic_write(&self.path, &settings_json(&value)?)?;
         if guard.mcp.excluded_homes != value.mcp.excluded_homes
             || guard.mcp.enabled != value.mcp.enabled
         {
@@ -304,6 +327,59 @@ fn take_desktop_options(stored: &mut serde_json::Value) -> Result<Option<Desktop
         .collect();
     if migrated.is_empty() { return Ok(None) }
     serde_json::from_value(serde_json::Value::Object(migrated)).map(Some).map_err(storage)
+}
+
+/// File that stores RTSP settings separately from the shared settings file.
+const RTSP_FILE: &str = "rtsp-settings-v1.json";
+
+/// Pull an inline `rtsp` object out of the shared settings file (written by
+/// early fork builds) so the shared file can be rewritten without it.
+fn take_rtsp_settings(stored: &mut serde_json::Value) -> Option<RtspSettings> {
+    let value = stored.as_object_mut()?.remove("rtsp")?;
+    serde_json::from_value(value).ok()
+}
+
+/// Serialize the shared settings file without the fork-only `rtsp` field.
+fn settings_json(value: &AppSettings) -> Result<Vec<u8>> {
+    let mut stored = serde_json::to_value(value).map_err(storage)?;
+    if let Some(object) = stored.as_object_mut() {
+        object.remove("rtsp");
+    }
+    serde_json::to_vec_pretty(&stored).map_err(storage)
+}
+
+/// RTSP settings are auxiliary: an unreadable file must never block the app
+/// from starting, so fall back to defaults instead of returning an error.
+fn read_rtsp_file(path: &std::path::Path) -> Option<RtspSettings> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<RtspSettings>(&bytes) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                eprintln!("[settings] ignoring unreadable RTSP settings file");
+                None
+            }
+        },
+        Err(_) => None,
+    }
+}
+
+/// Replace invalid RTSP settings (bad port/bind/quality or a port clash with
+/// MCP) with defaults so the shared settings file can never fail validation
+/// because of a stale RTSP value.
+fn sanitize_rtsp(rtsp: RtspSettings, mcp_port: u16) -> RtspSettings {
+    let valid = rtsp.port >= 1024
+        && rtsp.port != mcp_port
+        && matches!(rtsp.bind.as_str(), "127.0.0.1" | "0.0.0.0")
+        && matches!(rtsp.quality.as_str(), "auto" | "sd" | "hd");
+    if valid {
+        return rtsp;
+    }
+    eprintln!("[settings] ignoring invalid RTSP settings");
+    let mut fallback = RtspSettings::default();
+    while fallback.port == mcp_port {
+        fallback.port = fallback.port.saturating_add(1);
+    }
+    fallback
 }
 
 pub fn directory() -> Result<PathBuf> {
@@ -443,6 +519,75 @@ mod tests {
         enabled.rtsp.bind = "0.0.0.0".into();
         enabled.rtsp.quality = "sd".into();
         enabled.validate().unwrap();
+    }
+    #[test]
+    fn rtsp_settings_are_stored_outside_the_released_settings_file() {
+        let root = std::env::temp_dir()
+            .join(format!("mijia-rtsp-settings-{}", uuid::Uuid::new_v4()));
+        let path = root.join("app-settings-v1.json");
+        // Schema of the released client: unknown fields are rejected.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Released {
+            version: u32,
+            startup_monitor: bool,
+            startup_home: Option<serde_json::Value>,
+            close_to_tray: bool,
+            keep_awake: bool,
+            mcp: serde_json::Value,
+        }
+        let store = Store::open(path.clone()).unwrap();
+        let mut value = AppSettings::default();
+        value.rtsp.enabled = true;
+        value.rtsp.bind = "0.0.0.0".into();
+        value.rtsp.quality = "sd".into();
+        store.save(value.clone()).unwrap();
+        let main: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(main.get("rtsp").is_none());
+        let _: Released = serde_json::from_value(main).unwrap();
+        assert!(root.join(RTSP_FILE).is_file());
+        let reopened = Store::open(path.clone()).unwrap();
+        assert_eq!(reopened.get().rtsp, value.rtsp);
+
+        // Inline `rtsp` from early fork builds migrates out of the shared file.
+        let legacy = serde_json::json!({"version":1,"closeToTray":false,"rtsp":{"enabled":true,"port":8555,"bind":"127.0.0.1","quality":"hd"}});
+        atomic_write(&path, &serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        std::fs::remove_file(root.join(RTSP_FILE)).unwrap();
+        let migrated = Store::open(path.clone()).unwrap();
+        assert!(migrated.get().rtsp.enabled && migrated.get().rtsp.port == 8555);
+        assert!(!migrated.get().close_to_tray);
+        let main: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(main.get("rtsp").is_none());
+        let saved: RtspSettings =
+            serde_json::from_slice(&std::fs::read(root.join(RTSP_FILE)).unwrap()).unwrap();
+        assert_eq!(saved, migrated.get().rtsp);
+
+        // A corrupt or invalid RTSP file must never block startup.
+        std::fs::write(root.join(RTSP_FILE), b"{not json").unwrap();
+        assert!(Store::open(path.clone()).is_ok());
+        std::fs::write(
+            root.join(RTSP_FILE),
+            br#"{"enabled":true,"port":80,"bind":"bad","quality":"4k"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Store::open(path.clone()).unwrap().get().rtsp,
+            RtspSettings::default()
+        );
+
+        // A saved MCP port clash is sanitized instead of failing validation.
+        std::fs::write(
+            root.join(RTSP_FILE),
+            br#"{"enabled":true,"port":8554,"bind":"127.0.0.1","quality":"hd"}"#,
+        )
+        .unwrap();
+        atomic_write(&path, br#"{"version":1,"mcp":{"localPort":8554}}"#).unwrap();
+        let sanitized = Store::open(path).unwrap();
+        assert_ne!(sanitized.get().rtsp.port, 8554);
+        assert!(sanitized.get().validate().is_ok());
+        let _ = std::fs::remove_dir_all(root);
     }
     #[test]
     fn retired_memories_are_archived_once_without_changing_other_preferences() {

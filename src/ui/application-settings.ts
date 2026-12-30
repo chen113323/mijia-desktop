@@ -27,6 +27,7 @@ export class ApplicationSettingsController{
  private updateBusy=false;private updateError='';private aboutNotesOpen=false;
  private disposed=false;
  private automaticCheck?:ReturnType<typeof setInterval>;
+ private rtspRefresh?:ReturnType<typeof setInterval>;
  private notifiedVersion?:string;
  private installFailureRevision=-1;
  private reportInstallFailure(status:AppUpdateStatus){
@@ -42,6 +43,20 @@ export class ApplicationSettingsController{
   ++this.version;
   clearInterval(this.automaticCheck);
   this.automaticCheck=undefined;
+  clearInterval(this.rtspRefresh);
+  this.rtspRefresh=undefined;
+ }
+ private syncRtspRefresh():void{
+  const active=!this.disposed&&this.data?.settings.rtsp.enabled===true;
+  if(!active){clearInterval(this.rtspRefresh);this.rtspRefresh=undefined;return;}
+  if(this.rtspRefresh!==undefined)return;
+  this.rtspRefresh=setInterval(()=>{
+   if(this.disposed||!this.data?.settings.rtsp.enabled||this.pending>0)return;
+   if(document.visibilityState==='hidden')return;
+   const focused=document.activeElement;
+   if(focused&&/^(INPUT|SELECT|TEXTAREA)$/.test(focused.tagName))return;
+   void this.load(true);
+  },4000);
  }
  private syncAutomaticCheck():void{
   if(this.disposed||!this.data?.desktopOptions.autoCheckUpdates||!this.data.update.supported){
@@ -186,6 +201,7 @@ export class ApplicationSettingsController{
    else if(this.data&&this.pending&&!force){data.settings=this.data.settings;data.desktopOptions=this.data.desktopOptions;data.autostart=this.data.autostart;}
    this.data=data;this.error='';this.reportInstallFailure(data.update);
    if(!this.pending||force)this.syncAutomaticCheck();
+   this.syncRtspRefresh();
   }catch{if(!current())return;this.error='设置不可用';}
   if(!this.disposed&&before!==JSON.stringify([this.data,this.error]))this.changed();
  }
@@ -198,7 +214,7 @@ export class ApplicationSettingsController{
  private queueSave(change:(data:ApplicationSettingsView)=>void,save:(next:ApplicationSettingsView)=>Promise<ApplicationSettingsView>):void{
   if(!this.data)return;const next=structuredClone(this.data);change(next);this.data=next;const version=++this.version;++this.pending;this.changed();
   if(!next.desktopOptions.autoCheckUpdates)this.syncAutomaticCheck();
-  this.queue=this.queue.catch(()=>{}).then(async()=>{try{const result=await save(next);if(this.version===version){if(this.data&&this.data.update.revision>result.update.revision)result.update=this.data.update;this.data=result;this.error='';this.syncAutomaticCheck();}}catch{if(this.version===version){await this.load(true);this.error='设置未保存';}}finally{--this.pending;}if(!this.disposed)this.changed();});
+  this.queue=this.queue.catch(()=>{}).then(async()=>{try{const result=await save(next);if(this.version===version){if(this.data&&this.data.update.revision>result.update.revision)result.update=this.data.update;this.data=result;this.error='';this.syncAutomaticCheck();this.syncRtspRefresh();}}catch{if(this.version===version){await this.load(true);this.error='设置未保存';}}finally{--this.pending;}if(!this.disposed)this.changed();});
  }
  private row(label:string,control:HTMLElement,description=''):HTMLElement{return element('div','settings-row',settingsCopy(label,description),control);}
  private toggle(key:string,label:string,value:boolean,change:(value:boolean)=>void,description=''):HTMLElement{

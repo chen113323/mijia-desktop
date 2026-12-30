@@ -73,18 +73,22 @@ fn main() {
             }
             return;
         }
-        let path = std::env::temp_dir().join(format!("mijia-rtsp-test-{}.json", std::process::id()));
+        // Keep the temporary settings in a private directory so the shared
+        // `app-settings-v1.json` schema and other running instances are untouched.
+        let dir = std::env::temp_dir().join(format!("mijia-rtsp-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rtsp_path = dir.join("rtsp-settings-v1.json");
         let content = format!(
-            "{{\"version\":1,\"rtsp\":{{\"enabled\":true,\"port\":{port},\"bind\":\"{bind}\",\"quality\":\"{quality}\"}}}}"
+            "{{\"enabled\":true,\"port\":{port},\"bind\":\"{bind}\",\"quality\":\"{quality}\"}}"
         );
-        if let Err(error) = std::fs::write(&path, content) {
+        if let Err(error) = std::fs::write(&rtsp_path, content) {
             fail(format!("write temp settings: {error}"), 1);
         }
-        let store = match Store::open(path.clone()) {
+        let store = match Store::open(dir.join("app-settings-v1.json")) {
             Ok(store) => Arc::new(store),
             Err(error) => fail(format!("settings: {}", error.message), 1),
         };
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
         let manager = Manager::new(store);
         manager.apply().await;
         eprintln!("status: {}", manager.status());

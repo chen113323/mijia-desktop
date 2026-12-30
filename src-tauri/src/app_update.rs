@@ -15,7 +15,11 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 pub mod portable;
 mod installer;
 pub mod result;
-const REPOSITORY: &str = "ALittlePandaMan/mijia-desktop";
+// Fork builds must never install the upstream package: it would replace this
+// binary and drop the built-in RTSP server. Releases for this fork must be
+// published (and signed with the key matching `plugins.updater.pubkey`) in
+// this repository.
+const REPOSITORY: &str = "chen113323/mijia-desktop";
 const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Serialize)]
@@ -480,7 +484,7 @@ fn four_targets_keep_legacy_windows_selectors_and_reject_cross_updates() {
             let target = format!("windows-{cpu}{}", if portable { "-portable" } else { "" });
             assert_eq!(windows_target(cpu, portable), Some((target.as_str(), arch)));
             platforms.insert(target.clone(), serde_json::json!({
-                "url": format!("https://github.com/ALittlePandaMan/mijia-desktop/releases/download/v0.1.9/mijia-desktop-v0.1.9-windows-{arch}-{file}"),
+                "url": format!("https://github.com/chen113323/mijia-desktop/releases/download/v0.1.9/mijia-desktop-v0.1.9-windows-{arch}-{file}"),
                 "signature": target
             }));
         }

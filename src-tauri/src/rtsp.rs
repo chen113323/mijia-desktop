@@ -43,6 +43,16 @@ const DESCRIBE_WAIT: Duration = Duration::from_secs(15);
 /// RTSP client attached.
 const IDLE_TTL: Duration = Duration::from_secs(60);
 const REAP_INTERVAL: Duration = Duration::from_secs(5);
+/// Hard limits so a LAN client (or a port scanner) cannot spawn unbounded
+/// connections or camera workers.
+const MAX_CONNECTIONS: usize = 32;
+const MAX_STREAMS: usize = 16;
+/// A connection that has not issued PLAY is closed after this long.
+const SESSION_IDLE: Duration = Duration::from_secs(60);
+/// A playing connection without any RTSP request for this long is reclaimed.
+const PLAYING_IDLE: Duration = Duration::from_secs(600);
+/// Maximum size of a single RTSP request line or header line.
+const MAX_LINE: usize = 4096;
 
 fn elog(msg: impl AsRef<str>) {
     eprintln!("[rtsp] {}", msg.as_ref());
@@ -77,12 +87,17 @@ pub struct Manager {
     connections: Arc<camera::Connections>,
     state: Mutex<Option<Running>>,
     last_error: Mutex<Option<String>>,
+    /// Serializes `apply`/`stop` so concurrent settings changes cannot race on
+    /// the listening socket.
+    operation: tokio::sync::Mutex<()>,
 }
 
 struct Running {
     addr: SocketAddr,
+    settings: Mutex<RtspSettings>,
     hub: Arc<Hub>,
     cancel: CancellationToken,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Manager {
@@ -101,21 +116,23 @@ impl Manager {
             connections,
             state: Mutex::new(None),
             last_error: Mutex::new(None),
+            operation: tokio::sync::Mutex::new(()),
         }
     }
 
     pub fn status(&self) -> serde_json::Value {
         let settings = self.settings.get().rtsp;
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let error = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(run) = guard.as_ref() {
             return serde_json::json!({
                 "state": "running",
                 "port": run.addr.port(),
                 "bind": run.addr.ip().to_string(),
+                "error": error,
                 "streams": run.hub.status(&run.addr.ip().to_string(), run.addr.port()),
             });
         }
-        let error = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let state = if !settings.enabled {
             "stopped"
         } else if error.is_some() {
@@ -133,13 +150,37 @@ impl Manager {
     }
 
     /// Apply the current settings: stop the old server (if any) and start a new
-    /// one when enabled.
+    /// one when enabled. When only the quality changed the listener is kept and
+    /// camera streams are restarted instead of rebinding the port.
     pub async fn apply(&self) {
-        self.stop().await;
+        let _operation = self.operation.lock().await;
         let settings = self.settings.get().rtsp;
         if !settings.enabled {
+            self.stop_locked().await;
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         }
+        {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(run) = guard.as_ref() {
+                if run.addr.port() == settings.port && run.addr.ip().to_string() == settings.bind {
+                    let mut current = run.settings.lock().unwrap_or_else(|e| e.into_inner());
+                    if current.quality != settings.quality {
+                        run.hub.change_quality(&settings.quality);
+                        *current = settings.clone();
+                    }
+                    *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return;
+                }
+            }
+        }
+        let previous = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|run| run.settings.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        self.stop_locked().await;
         match start(&settings, self.connections.clone()).await {
             Ok(run) => {
                 elog(format!("listening on rtsp://{}:{}", run.addr.ip(), run.addr.port()));
@@ -148,15 +189,57 @@ impl Manager {
             }
             Err(error) => {
                 elog(format!("start failed: {}", error.message));
-                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.message);
+                let mut rolled_back = false;
+                if let Some(old) = previous.filter(|old| old.enabled) {
+                    match start(&old, self.connections.clone()).await {
+                        Ok(run) => {
+                            elog(format!(
+                                "rolled back to rtsp://{}:{}",
+                                run.addr.ip(),
+                                run.addr.port()
+                            ));
+                            *self.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(run);
+                            rolled_back = true;
+                        }
+                        Err(rollback) => {
+                            elog(format!("rollback failed: {}", rollback.message));
+                        }
+                    }
+                }
+                let message = if rolled_back {
+                    format!("新设置启动失败，已恢复原配置: {}", error.message)
+                } else {
+                    error.message
+                };
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
             }
         }
     }
 
     pub async fn stop(&self) {
+        let _operation = self.operation.lock().await;
+        self.stop_locked().await;
+    }
+
+    async fn stop_locked(&self) {
         let old = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(run) = old {
             run.cancel.cancel();
+            run.hub.shutdown();
+            // Wait until the listener and reaper have actually exited so a
+            // following start() can rebind the same port without a race.
+            for task in run.tasks {
+                let _ = task.await;
+            }
+        }
+    }
+
+    /// Cancel every active camera stream while keeping the listener alive.
+    /// Used when the account logs out or changes so streams from the previous
+    /// account stop immediately.
+    pub fn drop_streams(&self) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(run) = guard.as_ref() {
             run.hub.shutdown();
         }
     }
@@ -177,13 +260,19 @@ async fn start(settings: &RtspSettings, connections: Arc<camera::Connections>) -
     })?;
     let cancel = CancellationToken::new();
     let hub = Arc::new(Hub::new(settings.quality.clone(), connections));
-    hub.spawn_reaper(cancel.clone());
-    {
+    let reaper = hub.spawn_reaper(cancel.clone());
+    let accept = {
         let hub = hub.clone();
         let cancel = cancel.clone();
-        tokio::spawn(async move { accept_loop(listener, hub, cancel).await });
-    }
-    Ok(Running { addr, hub, cancel })
+        tokio::spawn(async move { accept_loop(listener, hub, cancel).await })
+    };
+    Ok(Running {
+        addr,
+        settings: Mutex::new(settings.clone()),
+        hub,
+        cancel,
+        tasks: vec![reaper, accept],
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +316,8 @@ struct Stream {
     state: Mutex<&'static str>,
     last_error: Mutex<Option<String>>,
     last_frame: Mutex<Option<Instant>>,
+    /// Timestamp of the most recent published frame, used for RTP-Info.
+    last_pts: AtomicU32,
 }
 
 impl Stream {
@@ -245,6 +336,7 @@ impl Stream {
             state: Mutex::new("connecting"),
             last_error: Mutex::new(None),
             last_frame: Mutex::new(None),
+            last_pts: AtomicU32::new(0),
         }
     }
 
@@ -258,7 +350,9 @@ impl Stream {
     }
 
     fn detach(&self) {
-        self.subscribers.fetch_sub(1, Ordering::AcqRel);
+        let _ = self.subscribers.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            Some(value.saturating_sub(1))
+        });
         self.touch();
     }
 
@@ -268,7 +362,9 @@ impl Stream {
     }
 
     fn remove_connection(&self) {
-        self.connections.fetch_sub(1, Ordering::AcqRel);
+        let _ = self.connections.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            Some(value.saturating_sub(1))
+        });
         self.touch();
     }
 
@@ -349,6 +445,7 @@ impl Stream {
             }
         }
         *self.last_frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.last_pts.store(pts, Ordering::Relaxed);
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = "streaming";
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = self.tx.send(Frame {
@@ -374,50 +471,86 @@ impl Stream {
                 return self.current_params();
             };
             let notified = self.params_ready.notified();
+            tokio::pin!(notified);
+            // Poll as a fallback so a notification fired between the check
+            // above and the first poll cannot be lost.
             tokio::select! {
-                _ = notified => {}
-                _ = tokio::time::sleep(remaining) => return self.current_params(),
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(remaining.min(Duration::from_millis(50))) => {}
             }
         }
     }
 }
 
 struct Hub {
-    quality: String,
+    quality: RwLock<String>,
     connections: Arc<camera::Connections>,
     streams: Mutex<HashMap<String, Arc<Stream>>>,
+    active_connections: AtomicUsize,
 }
 
 impl Hub {
     fn new(quality: String, connections: Arc<camera::Connections>) -> Self {
         Self {
-            quality,
+            quality: RwLock::new(quality),
             connections,
             streams: Mutex::new(HashMap::new()),
+            active_connections: AtomicUsize::new(0),
         }
     }
 
     /// Get or lazily create the stream for a DID and make sure its worker runs.
-    fn stream(self: &Arc<Self>, did: &str) -> Arc<Stream> {
+    /// Returns `None` once `MAX_STREAMS` distinct cameras are active.
+    fn stream(self: &Arc<Self>, did: &str) -> Option<Arc<Stream>> {
         let mut map = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, stream| !stream.cancel.is_cancelled());
         if let Some(stream) = map.get(did) {
-            if !stream.cancel.is_cancelled() {
-                stream.touch();
-                return stream.clone();
-            }
-            map.remove(did);
+            stream.touch();
+            return Some(stream.clone());
         }
-        let stream = Arc::new(Stream::new(did, &self.quality));
+        if map.len() >= MAX_STREAMS {
+            return None;
+        }
+        let quality = self.quality.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let stream = Arc::new(Stream::new(did, &quality));
         map.insert(did.to_string(), stream.clone());
         drop(map);
         let worker_stream = stream.clone();
         let connections = self.connections.clone();
-        tokio::spawn(async move { worker(worker_stream, connections).await });
-        stream
+        let hub = self.clone();
+        tokio::spawn(async move { worker(hub, worker_stream, connections).await });
+        Some(stream)
+    }
+
+    fn remove_stream(&self, did: &str, stream: &Arc<Stream>) {
+        let mut map = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(did).is_some_and(|current| Arc::ptr_eq(current, stream)) {
+            map.remove(did);
+        }
+    }
+
+    /// Change the preferred quality: update the setting and restart all camera
+    /// streams at the new quality without rebinding the RTSP listener.
+    fn change_quality(&self, quality: &str) {
+        *self.quality.write().unwrap_or_else(|e| e.into_inner()) = quality.to_string();
+        let streams: Vec<Arc<Stream>> = self
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, stream)| stream)
+            .collect();
+        for stream in streams {
+            elog(format!(
+                "quality changed to {quality}, restarting did={}",
+                mask(&stream.did)
+            ));
+            stream.cancel.cancel();
+        }
     }
 
     /// On-demand: stop camera sessions that have had no RTSP client for IDLE_TTL.
-    fn spawn_reaper(self: &Arc<Self>, cancel: CancellationToken) {
+    fn spawn_reaper(self: &Arc<Self>, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
         let hub = self.clone();
         tokio::spawn(async move {
             loop {
@@ -446,7 +579,7 @@ impl Hub {
                     stream.cancel.cancel();
                 }
             }
-        });
+        })
     }
 
     fn shutdown(&self) {
@@ -527,7 +660,7 @@ async fn find_device(cloud: &Arc<Cloud>, did: &str) -> Result<(Home, Device)> {
 }
 
 /// Reconnecting worker: opens the camera session and feeds frames to the hub.
-async fn worker(stream: Arc<Stream>, connections: Arc<camera::Connections>) {
+async fn worker(hub: Arc<Hub>, stream: Arc<Stream>, connections: Arc<camera::Connections>) {
     let cancel = stream.cancel.clone();
     let mut backoff = 1u64;
     loop {
@@ -538,8 +671,25 @@ async fn worker(stream: Arc<Stream>, connections: Arc<camera::Connections>) {
         let mut produced = false;
         match run_session(&stream, &connections, &cancel, &mut produced).await {
             Ok(()) => {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                // The camera ended the session on its own; keep the RTSP client
+                // attached and reconnect with backoff instead of leaving a dead
+                // stream in the hub.
+                elog(format!(
+                    "stream {} ended by camera, reconnecting",
+                    mask(&stream.did)
+                ));
                 stream.set_state("stopped", None);
-                break;
+                if produced {
+                    backoff = 1;
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                }
+                backoff = (backoff * 2).min(30);
             }
             Err(error) => {
                 if cancel.is_cancelled() {
@@ -563,6 +713,8 @@ async fn worker(stream: Arc<Stream>, connections: Arc<camera::Connections>) {
             }
         }
     }
+    cancel.cancel();
+    hub.remove_stream(&stream.did, &stream);
 }
 
 /// One camera session, mirroring the live monitor's open flow.
@@ -576,7 +728,12 @@ async fn run_session(
     let creds = auth::load()?
         .ok_or_else(|| AppError::new("notLoggedIn", "尚未登录小米账号", false))?;
     let cloud = Arc::new(Cloud::new(creds)?);
-    let (home, device) = find_device(&cloud, &did).await?;
+    let (home, device) = tokio::time::timeout(
+        Duration::from_secs(20),
+        find_device(&cloud, &did),
+    )
+    .await
+    .map_err(|_| AppError::new("deviceLookupTimeout", "查询摄像头超时", true))??;
     if !camera::category_supported(&device) {
         return Err(AppError::new("unsupported", "设备不是摄像头", false));
     }
@@ -623,7 +780,8 @@ async fn run_session(
         let mut config = tokio::time::timeout(
             Duration::from_secs(18),
             camera::open_live(
-                &cloud, &home, &device, &panel, host, &reading, intent, gate, revision, || true,
+                &cloud, &home, &device, &panel, host, &reading, intent, gate, revision,
+                || cancel.is_cancelled(),
             ),
         )
         .await
@@ -703,13 +861,21 @@ async fn accept_loop(listener: TcpListener, hub: Arc<Hub>, cancel: CancellationT
             accepted = listener.accept() => {
                 match accepted {
                     Ok((socket, peer)) => {
+                        let count = hub.active_connections.fetch_add(1, Ordering::AcqRel) + 1;
+                        if count > MAX_CONNECTIONS {
+                            hub.active_connections.fetch_sub(1, Ordering::AcqRel);
+                            elog(format!("rejecting {peer}: connection limit reached"));
+                            drop(socket);
+                            continue;
+                        }
                         let hub = hub.clone();
                         let cancel = cancel.clone();
                         tokio::spawn(async move {
                             let _ = socket.set_nodelay(true);
-                            if let Err(error) = handle_connection(socket, hub, cancel).await {
+                            if let Err(error) = handle_connection(socket, hub.clone(), cancel).await {
                                 elog(format!("client {peer} closed: {}", error.message));
                             }
+                            hub.active_connections.fetch_sub(1, Ordering::AcqRel);
                         });
                     }
                     Err(error) => {
@@ -736,21 +902,96 @@ impl Request {
 }
 
 struct ClientSession {
-    stream: Arc<Stream>,
+    guard: ConnectionGuard,
     session_id: String,
     rx: Option<broadcast::Receiver<Frame>>,
     rtp: RtpSender,
     playing: bool,
-    /// After the broadcast receiver lags behind (slow client) drop frames until
-    /// the next keyframe so the decoder does not receive broken references.
+    /// New clients (and clients that lagged behind) start at a keyframe so the
+    /// decoder never receives frames with missing references.
     need_keyframe: bool,
+}
+
+/// Owns the stream's SETUP/PLAY counters so every exit path (error, early
+/// return, TEARDOWN, server shutdown) releases them exactly once.
+struct ConnectionGuard {
+    stream: Arc<Stream>,
+    subscribed: bool,
+}
+
+impl ConnectionGuard {
+    fn new(stream: Arc<Stream>) -> Self {
+        stream.add_connection();
+        Self {
+            stream,
+            subscribed: false,
+        }
+    }
+
+    fn subscribe(&mut self) {
+        if !self.subscribed {
+            self.stream.attach();
+            self.subscribed = true;
+        }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        if self.subscribed {
+            self.stream.detach();
+        }
+        self.stream.remove_connection();
+    }
+}
+
+/// Cancels the per-connection token on every exit path (including `?` errors)
+/// so the reader task releases the read half promptly.
+struct CancelGuard(CancellationToken);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Read one line with a hard length limit so a client cannot grow memory by
+/// sending a header line without a newline.
+async fn read_line_limited(
+    reader: &mut BufReader<OwnedReadHalf>,
+    line: &mut String,
+    max: usize,
+) -> std::io::Result<usize> {
+    line.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let (consume, done) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        total += consume;
+        if total > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "rtsp line too long",
+            ));
+        }
+        line.push_str(&String::from_utf8_lossy(&available[..consume]));
+        reader.consume(consume);
+        if done {
+            return Ok(total);
+        }
+    }
 }
 
 async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> std::io::Result<Option<Request>> {
     let mut line = String::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
+        if read_line_limited(reader, &mut line, MAX_LINE).await? == 0 {
             return Ok(None);
         }
         if !line.trim().is_empty() {
@@ -765,8 +1006,7 @@ async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> std::io::Result<
     }
     let mut headers = HashMap::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
+        if read_line_limited(reader, &mut line, MAX_LINE).await? == 0 {
             break;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -837,9 +1077,12 @@ async fn handle_connection(
     hub: Arc<Hub>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let local_ip = socket.local_addr().ok().map(|addr| addr.ip());
     let (read_half, mut writer) = socket.into_split();
     let (request_tx, mut request_rx) = mpsc::channel::<Option<Request>>(8);
-    let reader_cancel = cancel.clone();
+    let connection_cancel = cancel.child_token();
+    let _cancel_guard = CancelGuard(connection_cancel.clone());
+    let reader_cancel = connection_cancel.clone();
     tokio::spawn(async move {
         let mut reader = BufReader::new(read_half);
         loop {
@@ -863,16 +1106,22 @@ async fn handle_connection(
     });
 
     let mut session: Option<ClientSession> = None;
+    let mut last_request = Instant::now();
     loop {
         let playing = session.as_ref().is_some_and(|s| s.playing);
+        let idle = if playing { PLAYING_IDLE } else { SESSION_IDLE };
+        let idle_deadline = tokio::time::Instant::from_std(last_request + idle);
         let incoming = if playing {
             let active = session.as_mut().expect("playing session");
-            let stream = active.stream.clone();
+            let stream = active.guard.stream.clone();
+            let stream_cancel = stream.cancel.clone();
             let rx = active.rx.as_mut().expect("playing session has receiver");
             let rtp = &mut active.rtp;
             let need_keyframe = &mut active.need_keyframe;
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = stream_cancel.cancelled() => break,
+                _ = tokio::time::sleep_until(idle_deadline) => break,
                 incoming = request_rx.recv() => incoming,
                 frame = rx.recv() => {
                     match frame {
@@ -897,12 +1146,14 @@ async fn handle_connection(
         } else {
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep_until(idle_deadline) => break,
                 incoming = request_rx.recv() => incoming,
             }
         };
         let Some(Some(request)) = incoming else {
             break;
         };
+        last_request = Instant::now();
         let cseq = request.cseq;
         match request.method.as_str() {
             "OPTIONS" => {
@@ -921,10 +1172,25 @@ async fn handle_connection(
                     respond(&mut writer, 404, "Not Found", cseq, &[], &[]).await?;
                     continue;
                 };
-                let stream = hub.stream(&did);
+                let Some(stream) = hub.stream(&did) else {
+                    let message = "too many concurrent streams";
+                    respond(
+                        &mut writer,
+                        503,
+                        "Service Unavailable",
+                        cseq,
+                        &[
+                            ("Content-Type", "text/plain"),
+                            ("Content-Length", &message.len().to_string()),
+                        ],
+                        message.as_bytes(),
+                    )
+                    .await?;
+                    continue;
+                };
                 match stream.wait_params(DESCRIBE_WAIT).await {
                     Some(params) => {
-                        let sdp = sdp(&did, &params);
+                        let sdp = sdp(&did, &params, local_ip);
                         let content_base = format!("{}/", request.uri.trim_end_matches('/'));
                         let length = sdp.len().to_string();
                         respond(
@@ -959,6 +1225,11 @@ async fn handle_connection(
                 }
             }
             "SETUP" => {
+                if session.is_some() {
+                    // One session per TCP connection; replace is not supported.
+                    respond(&mut writer, 455, "Method Not Valid in This State", cseq, &[], &[]).await?;
+                    continue;
+                }
                 let Some(did) = did_from_uri(&request.uri) else {
                     respond(&mut writer, 404, "Not Found", cseq, &[], &[]).await?;
                     continue;
@@ -980,8 +1251,23 @@ async fn handle_connection(
                     continue;
                 }
                 let channels = parse_interleaved(transport).unwrap_or((0, 1));
-                let stream = hub.stream(&did);
-                stream.add_connection();
+                let Some(stream) = hub.stream(&did) else {
+                    let message = "too many concurrent streams";
+                    respond(
+                        &mut writer,
+                        503,
+                        "Service Unavailable",
+                        cseq,
+                        &[
+                            ("Content-Type", "text/plain"),
+                            ("Content-Length", &message.len().to_string()),
+                        ],
+                        message.as_bytes(),
+                    )
+                    .await?;
+                    continue;
+                };
+                let guard = ConnectionGuard::new(stream);
                 let session_id = format!("{:08X}", next_id());
                 let ssrc = next_id();
                 let rtp = RtpSender::new(channels.0, ssrc);
@@ -1000,12 +1286,12 @@ async fn handle_connection(
                 )
                 .await?;
                 session = Some(ClientSession {
-                    stream,
+                    guard,
                     session_id,
                     rx: None,
                     rtp,
                     playing: false,
-                    need_keyframe: false,
+                    need_keyframe: true,
                 });
             }
             "PLAY" => {
@@ -1021,12 +1307,16 @@ async fn handle_connection(
                     }
                 }
                 if !active.playing {
-                    active.rx = Some(active.stream.tx.subscribe());
-                    active.stream.attach();
+                    active.rx = Some(active.guard.stream.tx.subscribe());
+                    active.guard.subscribe();
                     active.playing = true;
                 }
-                let rtptime = next_id();
-                let rtp_info = format!("url={};seq=0;rtptime={rtptime}", request.uri);
+                // Always resume at a keyframe so the decoder never starts (or
+                // resumes) from a P-frame with missing references.
+                active.need_keyframe = true;
+                let rtptime = active.guard.stream.last_pts.load(Ordering::Relaxed);
+                let seq = active.rtp.seq;
+                let rtp_info = format!("url={};seq={seq};rtptime={rtptime}", request.uri);
                 let session_header = format!("{};timeout=60", active.session_id);
                 respond(
                     &mut writer,
@@ -1067,12 +1357,6 @@ async fn handle_connection(
             }
         }
     }
-    if let Some(active) = session.as_ref() {
-        if active.playing {
-            active.stream.detach();
-        }
-        active.stream.remove_connection();
-    }
     Ok(())
 }
 
@@ -1096,26 +1380,30 @@ fn did_from_uri(uri: &str) -> Option<String> {
 
 fn parse_interleaved(transport: &str) -> Option<(u8, u8)> {
     for part in transport.split(';') {
-        let part = part.trim();
-        if let Some(value) = part.strip_prefix("interleaved=") {
-            let mut parts = value.split('-');
-            let first: u8 = parts.next()?.parse().ok()?;
-            let second: u8 = parts
-                .next()
-                .and_then(|item| item.parse().ok())
-                .unwrap_or(first.wrapping_add(1));
-            return Some((first, second));
+        let Some((key, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("interleaved") {
+            continue;
         }
+        let mut parts = value.trim().split('-');
+        let first: u8 = parts.next()?.trim().parse().ok()?;
+        let second: u8 = parts
+            .next()
+            .and_then(|item| item.trim().parse().ok())
+            .unwrap_or(first.wrapping_add(1));
+        return Some((first, second));
     }
     None
 }
 
-fn sdp(did: &str, params: &CodecParameters) -> String {
+fn sdp(did: &str, params: &CodecParameters, local_ip: Option<IpAddr>) -> String {
+    let origin = local_ip.map(|ip| ip.to_string()).unwrap_or_else(|| "0.0.0.0".to_string());
     let header = format!(
         "v=0\r\n\
-         o=- 0 0 IN IP4 0.0.0.0\r\n\
+         o=- 0 0 IN IP4 {origin}\r\n\
          s=mijia-desktop {did}\r\n\
-         c=IN IP4 0.0.0.0\r\n\
+         c=IN IP4 {origin}\r\n\
          t=0 0\r\n\
          a=control:*\r\n\
          m=video 0 RTP/AVP {RTP_PAYLOAD_TYPE}\r\n"
@@ -1139,9 +1427,20 @@ fn sdp(did: &str, params: &CodecParameters) -> String {
             let vps = STANDARD.encode(params.vps.as_deref().unwrap_or(&[]));
             let sps = STANDARD.encode(&params.sps);
             let pps = STANDARD.encode(&params.pps);
+            // RFC 7798 fmtp: profile/tier/level from the HEVC SPS profile_tier_level.
+            let extra = if params.sps.len() >= 15 {
+                format!(
+                    ";profile-id={};tier-flag={};level-id={}",
+                    params.sps[3] & 0x1f,
+                    (params.sps[3] >> 5) & 1,
+                    params.sps[14]
+                )
+            } else {
+                String::new()
+            };
             format!(
                 "a=rtpmap:{RTP_PAYLOAD_TYPE} H265/90000\r\n\
-                 a=fmtp:{RTP_PAYLOAD_TYPE} sprop-vps={vps};sprop-sps={sps};sprop-pps={pps}\r\n\
+                 a=fmtp:{RTP_PAYLOAD_TYPE} sprop-vps={vps};sprop-sps={sps};sprop-pps={pps}{extra}\r\n\
                  a=control:trackID=0\r\n"
             )
         }
@@ -1358,7 +1657,12 @@ fn demux_ts(bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
             if let Some(frame) = current.take() {
                 frames.push(frame);
             }
-            if payload.len() < 9 || payload[0] != 0 || payload[1] != 0 || payload[2] != 1 {
+            if payload.len() < 9
+                || payload[0] != 0
+                || payload[1] != 0
+                || payload[2] != 1
+                || payload[3] & 0xf0 != 0xe0
+            {
                 continue;
             }
             let flags = payload[7];
@@ -1496,18 +1800,32 @@ mod tests {
 
     #[test]
     fn hevc_sdp_uses_h265_and_sprop_parameters() {
+        let mut sps = vec![0x42, 0x01, 0x01, 0x01];
+        sps.extend_from_slice(&[0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x5d]);
+        assert_eq!(sps.len(), 15);
         let params = CodecParameters {
+            codec: Codec::Hevc,
+            vps: Some(vec![0x40, 0x01]),
+            sps,
+            pps: vec![0x44, 0x01],
+        };
+        let text = sdp("123456", &params, Some(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 0, 2))));
+        assert!(text.contains("a=rtpmap:96 H265/90000"));
+        assert!(text.contains("sprop-vps="));
+        assert!(text.contains("sprop-sps="));
+        assert!(text.contains("sprop-pps="));
+        assert!(text.contains("profile-id=1;tier-flag=0;level-id=93"));
+        assert!(text.contains("a=control:trackID=0"));
+        assert!(text.contains("c=IN IP4 192.168.0.2"));
+        let short = CodecParameters {
             codec: Codec::Hevc,
             vps: Some(vec![0x40, 0x01]),
             sps: vec![0x42, 0x01],
             pps: vec![0x44, 0x01],
         };
-        let text = sdp("123456", &params);
-        assert!(text.contains("a=rtpmap:96 H265/90000"));
-        assert!(text.contains("sprop-vps="));
-        assert!(text.contains("sprop-sps="));
-        assert!(text.contains("sprop-pps="));
-        assert!(text.contains("a=control:trackID=0"));
+        let text = sdp("123456", &short, None);
+        assert!(!text.contains("profile-id="));
+        assert!(text.contains("c=IN IP4 0.0.0.0"));
     }
 
     #[test]
@@ -1517,6 +1835,7 @@ mod tests {
         assert_eq!(did_from_uri("/123456").as_deref(), Some("123456"));
         assert!(did_from_uri("rtsp://127.0.0.1:8554/").is_none());
         assert_eq!(parse_interleaved("RTP/AVP/TCP;unicast;interleaved=0-1"), Some((0, 1)));
+        assert_eq!(parse_interleaved("RTP/AVP/TCP;unicast;INTERLEAVED=2-3"), Some((2, 3)));
         assert_eq!(parse_interleaved("RTP/AVP/TCP;unicast"), None);
     }
 
@@ -1630,11 +1949,30 @@ mod tests {
         let (status, head, _) = read_response(&mut client).await;
         assert_eq!(status, 200);
         assert!(head.contains("RTP-Info:"));
+        let expected_seq = head
+            .lines()
+            .find_map(|line| line.strip_prefix("RTP-Info:"))
+            .and_then(|value| value.split(';').find_map(|part| part.strip_prefix("seq=")))
+            .and_then(|value| value.trim().parse::<u16>().ok())
+            .expect("RTP-Info seq");
+
+        // A P-frame published right after PLAY must be held back until the next
+        // keyframe so the decoder never starts with missing references.
+        let p_frame = [0u8, 0, 0, 1, 0x41, 9, 9];
+        stream.publish(90000, p_frame.to_vec(), Codec::H264);
+        let mut probe = [0u8; 4];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), client.read_exact(&mut probe))
+                .await
+                .is_err(),
+            "P-frame must not be sent before a keyframe"
+        );
 
         stream.publish(90000, keyframe_annexb(&sps, &pps, &idr), Codec::H264);
 
         let mut seen = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut first_seq = None;
         while seen.len() < 3 {
             let mut header = [0u8; 4];
             tokio::time::timeout_at(deadline, client.read_exact(&mut header))
@@ -1651,16 +1989,40 @@ mod tests {
                 .unwrap();
             assert_eq!(packet[0], 0x80);
             assert_eq!(packet[1] & 0x7f, RTP_PAYLOAD_TYPE);
+            if first_seq.is_none() {
+                first_seq = Some(u16::from_be_bytes([packet[2], packet[3]]));
+            }
             seen.push(packet[12] & 0x1f);
         }
         assert_eq!(seen, vec![7, 8, 5]);
+        assert_eq!(first_seq, Some(expected_seq));
+
+        // A second SETUP on the same connection is rejected and does not leak
+        // connection counts.
+        client
+            .write_all(b"SETUP rtsp://127.0.0.1/123456/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
+            .await
+            .unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 455);
+        assert_eq!(stream.connections.load(Ordering::Acquire), 1);
 
         let teardown = format!(
-            "TEARDOWN rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 5\r\nSession: {session}\r\n\r\n"
+            "TEARDOWN rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 6\r\nSession: {session}\r\n\r\n"
         );
         client.write_all(teardown.as_bytes()).await.unwrap();
         let (status, _, _) = read_response(&mut client).await;
         assert_eq!(status, 200);
+        for _ in 0..50 {
+            if stream.subscribers.load(Ordering::Acquire) == 0
+                && stream.connections.load(Ordering::Acquire) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(stream.subscribers.load(Ordering::Acquire), 0);
+        assert_eq!(stream.connections.load(Ordering::Acquire), 0);
         cancel.cancel();
     }
 
