@@ -244,7 +244,22 @@ export class ApplicationSettingsController{
   rtspEndpoint.append(element('span','settings-mcp-address-label','拉流地址'),element('div','settings-mcp-address-value',element('code','settings-mcp-url',`rtsp://${rtspHost}:${rtsp.port}/<摄像头DID>`)));
   rtspCard.append(rtspService,rtspEndpoint,rtspPort,rtspBind,rtspQuality);
   if(rtspStatus.error)rtspCard.append(element('p','settings-caption',rtspStatus.error));
-  else if(rtspStatus.state==='running')rtspCard.append(element('p','settings-caption',`正在串流 ${rtspStatus.streams.filter(s=>s.state==='streaming').length} / ${rtspStatus.streams.length} 路摄像头`));
+  else if(rtspStatus.state==='running'){
+   rtspCard.append(element('p','settings-caption',`正在串流 ${rtspStatus.streams.filter(s=>s.state==='streaming').length} / ${rtspStatus.streams.length} 路摄像头`));
+   if(rtspStatus.streams.length){
+    const list=element('div','settings-mcp-endpoint');
+    list.append(element('span','settings-mcp-address-label','摄像头拉流地址（每台摄像头按 DID 独立成流）'));
+    for(const stream of rtspStatus.streams){
+     const url=`rtsp://${rtspHost}:${rtsp.port}/${stream.did}`;
+     const row=element('div','settings-mcp-address-value');
+     row.append(element('code','settings-mcp-url',url),element('span','settings-caption',stream.state==='streaming'?`${stream.clients} 个客户端`:(stream.error??stream.state)));
+     const copy=button('复制','settings-action settings-mcp-button',()=>{void navigator.clipboard.writeText(url).then(()=>showToast(document.body,`已复制 ${stream.did} 的拉流地址`,true),()=>showToast(document.body,'复制失败',false));});
+     row.append(copy);
+     list.append(row);
+    }
+    rtspCard.append(list);
+   }
+  }
   application.append(settingsGroup('启动',startup),settingsGroup('后台与电源',background),settingsGroup('RTSP 串流',rtspCard));
    if(this.error)application.append(element('p','settings-caption',this.error));return application;
   }

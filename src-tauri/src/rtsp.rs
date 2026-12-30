@@ -93,7 +93,7 @@ impl Manager {
                 "state": "running",
                 "port": run.addr.port(),
                 "bind": run.addr.ip().to_string(),
-                "streams": run.hub.status(),
+                "streams": run.hub.status(&run.addr.ip().to_string(), run.addr.port()),
             });
         }
         let error = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -385,13 +385,14 @@ impl Hub {
         }
     }
 
-    fn status(&self) -> serde_json::Value {
+    fn status(&self, host: &str, port: u16) -> serde_json::Value {
         let map = self.streams.lock().unwrap_or_else(|e| e.into_inner());
         let mut rows: Vec<serde_json::Value> = map
             .values()
             .map(|s| {
                 serde_json::json!({
-                    "did": mask(&s.did),
+                    "did": s.did,
+                    "url": format!("rtsp://{}:{}/{}", host, port, s.did),
                     "state": *s.state.lock().unwrap_or_else(|e| e.into_inner()),
                     "clients": s.subscribers.load(Ordering::Relaxed),
                     "error": s.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -631,6 +632,9 @@ struct ClientSession {
     rx: Option<broadcast::Receiver<Frame>>,
     rtp: RtpSender,
     playing: bool,
+    /// After the broadcast receiver lags behind (slow client) drop frames until
+    /// the next keyframe so the decoder does not receive broken references.
+    need_keyframe: bool,
 }
 
 async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> std::io::Result<Option<Request>> {
@@ -757,12 +761,17 @@ async fn handle_connection(
             let stream = active.stream.clone();
             let rx = active.rx.as_mut().expect("playing session has receiver");
             let rtp = &mut active.rtp;
+            let need_keyframe = &mut active.need_keyframe;
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 incoming = request_rx.recv() => incoming,
                 frame = rx.recv() => {
                     match frame {
                         Ok(frame) => {
+                            if *need_keyframe {
+                                if !frame.keyframe { continue; }
+                                *need_keyframe = false;
+                            }
                             let params = if frame.keyframe { stream.current_params() } else { None };
                             let mut buffer = Vec::with_capacity(frame.data.len() + 128);
                             rtp.packetize_frame(&frame, params.as_ref(), &mut buffer);
@@ -770,7 +779,7 @@ async fn handle_connection(
                                 return Err(io_error("rtsp write", error));
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => { *need_keyframe = true; }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                     continue;
@@ -886,6 +895,7 @@ async fn handle_connection(
                     rx: None,
                     rtp,
                     playing: false,
+                    need_keyframe: false,
                 });
             }
             "PLAY" => {
