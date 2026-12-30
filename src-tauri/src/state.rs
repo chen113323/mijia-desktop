@@ -495,6 +495,12 @@ impl AppState {
         *self.inventory_time.lock().await = Some((home.to_owned(), std::time::Instant::now()));
     }
 
+    /// Shared camera connection registry so the built-in RTSP server coordinates
+    /// with the desktop windows (one live transport per camera, mirrors allowed).
+    pub(crate) fn camera_connections(&self) -> Arc<crate::camera::Connections> {
+        self.camera_connections.clone()
+    }
+
     pub fn new() -> Result<Self> {
         let (cloud, boot_error) = match auth::load().and_then(|c| c.map(Cloud::new).transpose()) {
             Ok(cloud) => (cloud.map(Arc::new), None),

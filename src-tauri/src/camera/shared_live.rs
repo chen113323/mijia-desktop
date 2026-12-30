@@ -22,7 +22,13 @@ impl Scope {
     }
 
     pub(super) fn matches(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.cloud, &other.cloud) && self.home == other.home
+        // Separate Cloud instances can be created for the same logged-in account
+        // (e.g. the built-in RTSP worker); share the live transport when the
+        // account identity matches, not only when the Arc pointer is identical.
+        (Arc::ptr_eq(&self.cloud, &other.cloud)
+            || (self.cloud.credentials.region == other.cloud.credentials.region
+                && self.cloud.credentials.user_id == other.cloud.credentials.user_id))
+            && self.home == other.home
             && self.model == other.model && self.owner == other.owner
             && self.target == other.target && self.read_only == other.read_only
     }
@@ -164,6 +170,26 @@ impl Drop for Viewer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn scope_matches_separate_cloud_instances_for_the_same_account() {
+        let device: Device = serde_json::from_value(json!({
+            "did":"test-device","model":"fixture.camera","name":"fixture","roomId":"","roomName":"","online":true
+        })).unwrap();
+        let first = Arc::new(super::super::tests::fixture_cloud(|_, _| panic!("offline media test")));
+        let second = Arc::new(super::super::tests::fixture_cloud(|_, _| panic!("offline media test")));
+        assert!(!Arc::ptr_eq(&first, &second));
+        let left = Scope::new(first.clone(), "fixture-home", &device);
+        let right = Scope::new(second.clone(), "fixture-home", &device);
+        assert!(left.matches(&right), "same account credentials should share live transport");
+        let other_account = Arc::new(Cloud::new(crate::auth::Credentials {
+            user_id: "2".into(), security: "Zml4dHVyZQ==".into(),
+            service_token: "fixture".into(), region: "cn".into(),
+            device_id: "fixture".into(), service_id: "mijia".into(), c_user_id: "fixture".into(),
+        }).unwrap());
+        let stranger = Scope::new(other_account, "fixture-home", &device);
+        assert!(!left.matches(&stranger));
+    }
 
     #[test]
     fn viewers_share_lifetime_and_have_independent_keyframe_queues() {

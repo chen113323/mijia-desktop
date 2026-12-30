@@ -1,11 +1,15 @@
-//! Built-in RTSP server (RTP-over-TCP, H.264 only).
+//! Built-in RTSP server (RTP-over-TCP, H.264 and H.265).
 //!
-//! Exposes logged-in cameras as `rtsp://<bind>:<port>/<did>`. Each camera is
-//! opened through the same `camera::Sessions` stack the live monitor uses; the
-//! TS chunks emitted as `media` events are demuxed back into Annex-B frames and
-//! packetized into RTP (RFC 6184, FU-A) over the RTSP TCP connection
-//! (interleaved channels 0/1). No transcoding: the camera's own H.264 stream is
-//! forwarded as-is, so CPU cost stays low.
+//! Exposes logged-in cameras as `rtsp://<bind>:<port>/<did>`. Streams are
+//! created on demand when a client asks for a DID and shut down after an idle
+//! period, so enabling the server does not keep every camera connected. Each
+//! camera uses the desktop app's shared `camera::Connections` registry: when the
+//! app already previews a camera the RTSP worker attaches as a shared-live
+//! mirror, and when RTSP owns the camera the app can attach as a mirror too.
+//! The TS chunks emitted as `media` events are demuxed back into Annex-B frames
+//! and packetized into RTP (RFC 6184 FU-A / RFC 7798) over the RTSP TCP
+//! connection (interleaved channels 0/1). No transcoding: the camera's own
+//! stream is forwarded as-is, so CPU cost stays low.
 //!
 //! Logs go to stderr with a `[rtsp]` prefix and never contain credentials.
 
@@ -35,6 +39,10 @@ use crate::spec::SpecRepository;
 const RTP_MTU: usize = 1400;
 const RTP_PAYLOAD_TYPE: u8 = 96;
 const DESCRIBE_WAIT: Duration = Duration::from_secs(15);
+/// On-demand streaming: a camera session is closed after this long without any
+/// RTSP client attached.
+const IDLE_TTL: Duration = Duration::from_secs(60);
+const REAP_INTERVAL: Duration = Duration::from_secs(5);
 
 fn elog(msg: impl AsRef<str>) {
     eprintln!("[rtsp] {}", msg.as_ref());
@@ -66,6 +74,7 @@ fn io_error(context: &str, error: impl std::fmt::Display) -> AppError {
 /// application settings change or the app starts.
 pub struct Manager {
     settings: Arc<Store>,
+    connections: Arc<camera::Connections>,
     state: Mutex<Option<Running>>,
     last_error: Mutex<Option<String>>,
 }
@@ -78,8 +87,18 @@ struct Running {
 
 impl Manager {
     pub fn new(settings: Arc<Store>) -> Self {
+        Self::with_connections(settings, Arc::new(camera::Connections::default()))
+    }
+
+    /// Share the desktop app's camera connection registry so RTSP and the
+    /// preview windows coordinate instead of opening competing sessions.
+    pub(crate) fn with_connections(
+        settings: Arc<Store>,
+        connections: Arc<camera::Connections>,
+    ) -> Self {
         Self {
             settings,
+            connections,
             state: Mutex::new(None),
             last_error: Mutex::new(None),
         }
@@ -121,7 +140,7 @@ impl Manager {
         if !settings.enabled {
             return;
         }
-        match start(&settings).await {
+        match start(&settings, self.connections.clone()).await {
             Ok(run) => {
                 elog(format!("listening on rtsp://{}:{}", run.addr.ip(), run.addr.port()));
                 *self.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(run);
@@ -143,7 +162,7 @@ impl Manager {
     }
 }
 
-async fn start(settings: &RtspSettings) -> Result<Running> {
+async fn start(settings: &RtspSettings, connections: Arc<camera::Connections>) -> Result<Running> {
     let ip: IpAddr = settings
         .bind
         .parse()
@@ -157,12 +176,8 @@ async fn start(settings: &RtspSettings) -> Result<Running> {
         )
     })?;
     let cancel = CancellationToken::new();
-    let hub = Arc::new(Hub::new(settings.quality.clone()));
-    {
-        let hub = hub.clone();
-        let cancel = cancel.clone();
-        tokio::spawn(async move { hub.prestart(cancel).await });
-    }
+    let hub = Arc::new(Hub::new(settings.quality.clone(), connections));
+    hub.spawn_reaper(cancel.clone());
     {
         let hub = hub.clone();
         let cancel = cancel.clone();
@@ -205,6 +220,10 @@ struct Stream {
     tx: broadcast::Sender<Frame>,
     cancel: CancellationToken,
     subscribers: AtomicUsize,
+    /// RTSP connections that currently hold a SETUP session on this stream.
+    connections: AtomicUsize,
+    /// Last time this stream had a client attached (or any RTSP activity).
+    last_active: Mutex<Instant>,
     state: Mutex<&'static str>,
     last_error: Mutex<Option<String>>,
     last_frame: Mutex<Option<Instant>>,
@@ -221,10 +240,47 @@ impl Stream {
             tx,
             cancel: CancellationToken::new(),
             subscribers: AtomicUsize::new(0),
+            connections: AtomicUsize::new(0),
+            last_active: Mutex::new(Instant::now()),
             state: Mutex::new("connecting"),
             last_error: Mutex::new(None),
             last_frame: Mutex::new(None),
         }
+    }
+
+    fn touch(&self) {
+        *self.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn attach(&self) {
+        self.subscribers.fetch_add(1, Ordering::AcqRel);
+        self.touch();
+    }
+
+    fn detach(&self) {
+        self.subscribers.fetch_sub(1, Ordering::AcqRel);
+        self.touch();
+    }
+
+    fn add_connection(&self) {
+        self.connections.fetch_add(1, Ordering::AcqRel);
+        self.touch();
+    }
+
+    fn remove_connection(&self) {
+        self.connections.fetch_sub(1, Ordering::AcqRel);
+        self.touch();
+    }
+
+    fn is_idle(&self, ttl: Duration) -> bool {
+        self.subscribers.load(Ordering::Acquire) == 0
+            && self.connections.load(Ordering::Acquire) == 0
+            && self
+                .last_active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed()
+                >= ttl
     }
 
     fn set_state(&self, state: &'static str, error: Option<String>) {
@@ -328,13 +384,15 @@ impl Stream {
 
 struct Hub {
     quality: String,
+    connections: Arc<camera::Connections>,
     streams: Mutex<HashMap<String, Arc<Stream>>>,
 }
 
 impl Hub {
-    fn new(quality: String) -> Self {
+    fn new(quality: String, connections: Arc<camera::Connections>) -> Self {
         Self {
             quality,
+            connections,
             streams: Mutex::new(HashMap::new()),
         }
     }
@@ -343,33 +401,52 @@ impl Hub {
     fn stream(self: &Arc<Self>, did: &str) -> Arc<Stream> {
         let mut map = self.streams.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(stream) = map.get(did) {
-            return stream.clone();
+            if !stream.cancel.is_cancelled() {
+                stream.touch();
+                return stream.clone();
+            }
+            map.remove(did);
         }
         let stream = Arc::new(Stream::new(did, &self.quality));
         map.insert(did.to_string(), stream.clone());
         drop(map);
         let worker_stream = stream.clone();
-        tokio::spawn(async move { worker(worker_stream).await });
+        let connections = self.connections.clone();
+        tokio::spawn(async move { worker(worker_stream, connections).await });
         stream
     }
 
-    /// Always-on: start every camera found in the logged-in account.
-    async fn prestart(self: &Arc<Self>, cancel: CancellationToken) {
-        match camera_dids().await {
-            Ok(dids) => {
-                elog(format!("prestarting {} camera stream(s)", dids.len()));
-                for did in dids {
-                    if cancel.is_cancelled() {
-                        break;
-                    }
-                    self.stream(&did);
+    /// On-demand: stop camera sessions that have had no RTSP client for IDLE_TTL.
+    fn spawn_reaper(self: &Arc<Self>, cancel: CancellationToken) {
+        let hub = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(REAP_INTERVAL) => {}
+                }
+                let expired: Vec<(String, Arc<Stream>)> = {
+                    let mut map = hub.streams.lock().unwrap_or_else(|e| e.into_inner());
+                    let stale: Vec<String> = map
+                        .iter()
+                        .filter(|(_, stream)| stream.is_idle(IDLE_TTL))
+                        .map(|(did, _)| did.clone())
+                        .collect();
+                    stale
+                        .into_iter()
+                        .filter_map(|did| map.remove(&did).map(|stream| (did, stream)))
+                        .collect()
+                };
+                for (did, stream) in expired {
+                    elog(format!(
+                        "idle stop did={} (no client for {}s)",
+                        mask(&did),
+                        IDLE_TTL.as_secs()
+                    ));
+                    stream.cancel.cancel();
                 }
             }
-            Err(error) => elog(format!(
-                "prestart skipped ({}): {}",
-                error.kind, error.message
-            )),
-        }
+        });
     }
 
     fn shutdown(&self) {
@@ -450,7 +527,7 @@ async fn find_device(cloud: &Arc<Cloud>, did: &str) -> Result<(Home, Device)> {
 }
 
 /// Reconnecting worker: opens the camera session and feeds frames to the hub.
-async fn worker(stream: Arc<Stream>) {
+async fn worker(stream: Arc<Stream>, connections: Arc<camera::Connections>) {
     let cancel = stream.cancel.clone();
     let mut backoff = 1u64;
     loop {
@@ -459,7 +536,7 @@ async fn worker(stream: Arc<Stream>) {
         }
         stream.set_state("connecting", None);
         let mut produced = false;
-        match run_session(&stream, &cancel, &mut produced).await {
+        match run_session(&stream, &connections, &cancel, &mut produced).await {
             Ok(()) => {
                 stream.set_state("stopped", None);
                 break;
@@ -475,7 +552,7 @@ async fn worker(stream: Arc<Stream>) {
                     error.message
                 ));
                 stream.set_state("error", Some(format!("[{}] {}", error.kind, error.message)));
-                if produced {
+                if produced || error.kind == "cameraInUse" {
                     backoff = 1;
                 }
                 tokio::select! {
@@ -489,7 +566,12 @@ async fn worker(stream: Arc<Stream>) {
 }
 
 /// One camera session, mirroring the live monitor's open flow.
-async fn run_session(stream: &Arc<Stream>, cancel: &CancellationToken, produced: &mut bool) -> Result<()> {
+async fn run_session(
+    stream: &Arc<Stream>,
+    connections: &Arc<camera::Connections>,
+    cancel: &CancellationToken,
+    produced: &mut bool,
+) -> Result<()> {
     let did = stream.did.clone();
     let creds = auth::load()?
         .ok_or_else(|| AppError::new("notLoggedIn", "尚未登录小米账号", false))?;
@@ -498,47 +580,74 @@ async fn run_session(stream: &Arc<Stream>, cancel: &CancellationToken, produced:
     if !camera::category_supported(&device) {
         return Err(AppError::new("unsupported", "设备不是摄像头", false));
     }
-    let panel = SpecRepository::new()?.panel(&device).await?;
-    let conns = Arc::new(camera::Connections::default());
-    let gate = conns.privacy(&cloud, &device)?;
-    let revision = gate.revision()?;
-    let intent = power::PlaybackIntent {
-        manual: true,
-        single_wake: true,
-    };
-    let mut reading = power::inspect_for_playback(
-        &cloud,
-        &panel,
-        device.shared_read_only,
-        device.online,
-        intent,
-    )
-    .await?;
-    let (privacy, revision) = gate.observe(reading.privacy, revision)?;
-    reading.privacy = privacy;
-    power::allow_playback(privacy, reading.prior.as_ref(), intent)?;
-    let host = camera::resolve_camera_host(&cloud, &home, &device)
-        .await
-        .unwrap_or(None);
-    let mut config = tokio::time::timeout(
-        Duration::from_secs(18),
-        camera::open_live(
-            &cloud, &home, &device, &panel, host, &reading, intent, gate, revision, || true,
-        ),
-    )
-    .await
-    .map_err(|_| AppError::new("videoConnectTimeout", "camera video connect timeout (18s)", true))??;
-    config.select_quality(&stream.quality)?;
-    camera::cloud_live::prepare(&mut config, &cloud, &home, &device, &panel, &reading);
-
     let stop = Arc::new(AtomicBool::new(false));
-    config.cancellable(stop.clone());
     let sessions = camera::Sessions::default();
-    let session_id = sessions.start(home.id.clone(), 1, did.clone(), config)?;
+    let ticket = sessions.begin();
+    // If a desktop window already previews this camera, mirror its shared live
+    // transport instead of opening a competing session to the device.
+    let (session_id, mirrored) = if let Some(id) = sessions.subscribe_live(
+        connections,
+        cloud.clone(),
+        &home.id,
+        1,
+        &device,
+        ticket,
+    )? {
+        elog(format!("mirroring desktop live did={}", mask(&did)));
+        (id, true)
+    } else {
+        let panel = SpecRepository::new()?.panel(&device).await?;
+        let gate = connections.privacy(&cloud, &device)?;
+        let revision = gate.revision()?;
+        let intent = power::PlaybackIntent {
+            manual: true,
+            single_wake: true,
+        };
+        let mut reading = power::inspect_for_playback(
+            &cloud,
+            &panel,
+            device.shared_read_only,
+            device.online,
+            intent,
+        )
+        .await?;
+        let (privacy, revision) = gate.observe(reading.privacy, revision)?;
+        reading.privacy = privacy;
+        power::allow_playback(privacy, reading.prior.as_ref(), intent)?;
+        // Claim the camera in the shared registry before negotiating so a
+        // desktop preview cannot open a second session concurrently.
+        let claim = connections.claim(&did, "rtsp", cloud.clone())?;
+        let host = camera::resolve_camera_host(&cloud, &home, &device)
+            .await
+            .unwrap_or(None);
+        let mut config = tokio::time::timeout(
+            Duration::from_secs(18),
+            camera::open_live(
+                &cloud, &home, &device, &panel, host, &reading, intent, gate, revision, || true,
+            ),
+        )
+        .await
+        .map_err(|_| AppError::new("videoConnectTimeout", "camera video connect timeout (18s)", true))??;
+        config.select_quality(&stream.quality)?;
+        camera::cloud_live::prepare(&mut config, &cloud, &home, &device, &panel, &reading);
+        config.cancellable(stop.clone());
+        // Publish a shared live stream so desktop windows can attach as mirrors.
+        config.share_live(cloud.clone(), &home.id, &device);
+        let id = sessions.start_reserved(
+            home.id.clone(),
+            1,
+            did.clone(),
+            config,
+            ticket,
+            Some(claim),
+        )?;
+        (id, false)
+    };
     elog(format!(
-        "session started did={} quality={}",
+        "session started did={} quality={} mode={}",
         mask(&did),
-        stream.quality
+        stream.quality,
+        if mirrored { "mirror" } else { "owner" }
     ));
     let outcome: Result<()> = 'session: loop {
         if cancel.is_cancelled() {
@@ -872,6 +981,7 @@ async fn handle_connection(
                 }
                 let channels = parse_interleaved(transport).unwrap_or((0, 1));
                 let stream = hub.stream(&did);
+                stream.add_connection();
                 let session_id = format!("{:08X}", next_id());
                 let ssrc = next_id();
                 let rtp = RtpSender::new(channels.0, ssrc);
@@ -912,11 +1022,8 @@ async fn handle_connection(
                 }
                 if !active.playing {
                     active.rx = Some(active.stream.tx.subscribe());
+                    active.stream.attach();
                     active.playing = true;
-                    active
-                        .stream
-                        .subscribers
-                        .fetch_add(1, Ordering::Relaxed);
                 }
                 let rtptime = next_id();
                 let rtp_info = format!("url={};seq=0;rtptime={rtptime}", request.uri);
@@ -962,11 +1069,9 @@ async fn handle_connection(
     }
     if let Some(active) = session.as_ref() {
         if active.playing {
-            active
-                .stream
-                .subscribers
-                .fetch_sub(1, Ordering::Relaxed);
+            active.stream.detach();
         }
+        active.stream.remove_connection();
     }
     Ok(())
 }
@@ -1466,7 +1571,7 @@ mod tests {
 
     #[tokio::test]
     async fn rtsp_handshake_serves_sdp_and_rtp_over_tcp() {
-        let hub = Arc::new(Hub::new("hd".to_string()));
+        let hub = Arc::new(Hub::new("hd".to_string(), Arc::new(camera::Connections::default())));
         let stream = Arc::new(Stream::new("123456", "hd"));
         hub.streams
             .lock()
@@ -1561,7 +1666,7 @@ mod tests {
 
     #[tokio::test]
     async fn udp_transport_is_rejected_with_461() {
-        let hub = Arc::new(Hub::new("hd".to_string()));
+        let hub = Arc::new(Hub::new("hd".to_string(), Arc::new(camera::Connections::default())));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let cancel = CancellationToken::new();

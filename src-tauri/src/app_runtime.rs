@@ -127,7 +127,10 @@ impl Runtime {
     }
     pub(crate) fn manage(app: &tauri::AppHandle, settings: Arc<Store>, silent_startup: bool) -> Arc<transport::Manager> {
         let mcp = transport::Manager::new(app.clone(), settings.clone());
-        let rtsp = Arc::new(crate::rtsp::Manager::new(settings.clone()));
+        let rtsp = Arc::new(crate::rtsp::Manager::with_connections(
+            settings.clone(),
+            app.state::<AppState>().camera_connections(),
+        ));
         app.manage(Self {
             settings,
             mcp: mcp.clone(),

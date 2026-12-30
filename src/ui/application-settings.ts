@@ -245,7 +245,8 @@ export class ApplicationSettingsController{
   rtspCard.append(rtspService,rtspEndpoint,rtspPort,rtspBind,rtspQuality);
   if(rtspStatus.error)rtspCard.append(element('p','settings-caption',rtspStatus.error));
   else if(rtspStatus.state==='running'){
-   rtspCard.append(element('p','settings-caption',`正在串流 ${rtspStatus.streams.filter(s=>s.state==='streaming').length} / ${rtspStatus.streams.length} 路摄像头`));
+   const streaming=rtspStatus.streams.filter(s=>s.state==='streaming').length;
+   rtspCard.append(element('p','settings-caption',rtspStatus.streams.length?`正在串流 ${streaming} / ${rtspStatus.streams.length} 路摄像头（空闲 60 秒自动停流）`:'按需拉流：暂无客户端连接，拉流后自动启动，空闲 60 秒自动停流'));
    if(rtspStatus.streams.length){
     const list=element('div','settings-mcp-endpoint');
     list.append(element('span','settings-mcp-address-label','摄像头拉流地址（每台摄像头按 DID 独立成流）'));
