@@ -781,7 +781,7 @@ async fn run_session(
             Duration::from_secs(18),
             camera::open_live(
                 &cloud, &home, &device, &panel, host, &reading, intent, gate, revision,
-                || cancel.is_cancelled(),
+                || !cancel.is_cancelled(),
             ),
         )
         .await
