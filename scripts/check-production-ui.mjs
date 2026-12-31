@@ -60,6 +60,7 @@ try {
       unregisterCallback(id) { callbacks.delete(id); },
       async invoke(command, args = {}) {
         checkReleaseCalls.push(command);
+        if(command==='rtsp_cameras')return ['fixture-camera-1','fixture-camera-2'];
         if(command==='home_scene_consumables'){
           if(args.homeId!==snapshot.homeId||args.generation!==snapshot.generation)throw Error('Wrong supply scope');
           return {...args,items:supplies,incomplete:params.has('missing')};

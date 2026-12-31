@@ -313,6 +313,7 @@ const invoke=async(command:string,args:any={})=>{
    return structuredClone(route);
   }
   case'application_settings':return structuredClone(storedData);
+  case'rtsp_cameras':return ['fixture-camera-1','fixture-camera-2'];
   case'start_app_update':return{...controller.data!.update,revision:controller.data!.update.revision+1,state:'downloading',downloadedBytes:1048576,totalBytes:2097152,message:'正在下载更新…'};
   case'change_application_settings':if(failSave){failSave=false;throw{message:'模拟保存失败'};}storedData.settings=structuredClone(args.value);if(typeof args.autostart==='boolean')storedData.autostart=args.autostart;return structuredClone(storedData);
   case'change_desktop_option':if(args.option==='silentAutostart'){storedData.desktopOptions.silentAutostart=args.enabled;return structuredClone(storedData);}throw Error('Mock denied desktop option');

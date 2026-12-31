@@ -50,11 +50,11 @@ export class ApplicationSettingsController{
   this.rtspRefresh=undefined;
  }
  private syncRtspRefresh():void{
-  const active=!this.disposed&&this.data?.settings.rtsp.enabled===true;
+  const active=!this.disposed&&this.data?.settings.rtsp?.enabled===true;
   if(!active){clearInterval(this.rtspRefresh);this.rtspRefresh=undefined;return;}
   if(this.rtspRefresh!==undefined)return;
   this.rtspRefresh=setInterval(()=>{
-   if(this.disposed||!this.data?.settings.rtsp.enabled||this.pending>0)return;
+   if(this.disposed||!this.data?.settings.rtsp?.enabled||this.pending>0)return;
    if(document.visibilityState==='hidden')return;
    const focused=document.activeElement;
    if(focused&&/^(INPUT|SELECT|TEXTAREA)$/.test(focused.tagName))return;
@@ -209,6 +209,7 @@ export class ApplicationSettingsController{
    if(this.data&&this.data.update.revision>data.update.revision)data.update=this.data.update;
    if(data.scope!==this.data?.scope){this.assistant.setAccount(data.scope);++this.version;}
    else if(this.data&&this.pending&&!force){data.settings=this.data.settings;data.desktopOptions=this.data.desktopOptions;data.autostart=this.data.autostart;}
+   if(!data.settings.rtsp)data.settings.rtsp={enabled:false,port:8554,bind:'127.0.0.1',quality:'hd'};
    this.data=data;this.error='';this.reportInstallFailure(data.update);
    if(!this.pending||force)this.syncAutomaticCheck();
    this.syncRtspRefresh();
@@ -256,7 +257,7 @@ export class ApplicationSettingsController{
   background.append(this.toggle('app-close-tray','关闭后在后台运行',settings.closeToTray,value=>this.save(d=>{d.settings.closeToTray=value;}),'关闭窗口后保留托盘图标与后台服务'),
    this.toggle('app-awake','全屏监控时保持唤醒',settings.keepAwake,value=>this.save(d=>{d.settings.keepAwake=value;}),'防止电脑在监控过程中自动休眠'));
   const rtspCard=element('div','settings-card');
-  const rtsp=settings.rtsp;
+  const rtsp=settings.rtsp??{enabled:false,port:8554,bind:'127.0.0.1' as const,quality:'hd' as const};
   const rtspStatus=data.rtspStatus??{state:'stopped' as const,port:rtsp.port,bind:rtsp.bind,error:null,streams:[]};
   const rtspBadgeState=rtspStatus.state==='starting'?'stopped':rtspStatus.state;
   const rtspBadge=statusBadge(rtspStatus.state==='running'?'运行中':rtspStatus.state==='starting'?'启动中':rtspStatus.state==='error'?'未启动':'已关闭','settings-mcp-status',rtspBadgeState,true);
