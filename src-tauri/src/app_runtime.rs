@@ -551,9 +551,14 @@ pub async fn change_application_settings(
     }
     application_settings(app.clone()).await
 }
+/// List DIDs of cameras in the logged-in account so the settings page can show
+/// ready-to-copy RTSP URLs without waiting for a client to pull a stream.
 #[tauri::command]
-pub async fn mcp_connection_config(app: tauri::AppHandle) -> Result<String> {
-    let settings = app.state::<Runtime>().settings.get().mcp;
+pub async fn rtsp_cameras() -> Result<Vec<String>> {
+    crate::rtsp::discover_cameras().await
+}
+#[tauri::command]
+pub async fn mcp_connection_config(app: tauri::AppHandle) -> Result<String> {    let settings = app.state::<Runtime>().settings.get().mcp;
     let url = format!("http://127.0.0.1:{}/mcp", settings.local_port);
     serde_json::to_string_pretty(&json!({"mcpServers":{"mijia-desktop":{"url":url,"headers":{"Authorization":format!("Bearer {}",crate::local_secret::access_key()?)}}}})).map_err(crate::app_settings::storage)
 }

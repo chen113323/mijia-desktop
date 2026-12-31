@@ -1524,6 +1524,7 @@ mod desktop {
                 crate::app_runtime::change_application_settings,
                 crate::app_runtime::mcp_connection_config,
                 crate::app_runtime::mcp_rotate_key,
+                crate::app_runtime::rtsp_cameras,
                 media_storage,
                 choose_media_storage,
                 reset_media_storage,

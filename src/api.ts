@@ -38,7 +38,7 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
     reads.push('router_overview','scale_history');
     const localOnly=['change_home_preferences'];
 
-    reads.push('home_scenes','home_scene_usage','home_scene_usage_detail','home_scene_consumables','application_settings','application_devices','application_mcp_channels');
+    reads.push('home_scenes','home_scene_usage','home_scene_usage_detail','home_scene_consumables','application_settings','rtsp_cameras','application_devices','application_mcp_channels');
     reads.push('home_card_presentations','plugin:device-notifications|settings','plugin:device-notifications|catalog','plugin:device-notifications|status');
     const groupConfirmation=command==='switch_group_control'&&args?.confirmOnly===true;
     const cardConfirmation=command==='home_card_control'&&(args?.change as {confirmOnly?:boolean}|undefined)?.confirmOnly===true;
@@ -73,6 +73,7 @@ export const api = {
   sendFeedback:(payload:{homeId:string;generation:number;previewId:string;requestId:string;category:string;description:string;images:string[]})=>call<string>('send_device_feedback',payload),
   openAppProject:(page:'github')=>call<void>('open_app_project',{page}),
   applicationSettings:()=>call<import('./application-settings').ApplicationSettingsView>('application_settings'),
+  rtspCameras:()=>call<string[]>('rtsp_cameras'),
   changeApplicationSettings:(value:import('./application-settings').ApplicationSettings,autostart?:boolean)=>call<import('./application-settings').ApplicationSettingsView>('change_application_settings',{value,autostart:autostart??null}),
   changeDesktopOption:(option:keyof import('./application-settings').DesktopOptions,enabled:boolean)=>call<import('./application-settings').ApplicationSettingsView>('change_desktop_option',{option,enabled}),
   mcpConnectionConfig:()=>call<string>('mcp_connection_config'),

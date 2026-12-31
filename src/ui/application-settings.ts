@@ -28,6 +28,9 @@ export class ApplicationSettingsController{
  private disposed=false;
  private automaticCheck?:ReturnType<typeof setInterval>;
  private rtspRefresh?:ReturnType<typeof setInterval>;
+ private rtspCameras?:string[];
+ private rtspCamerasError?:string;
+ private rtspDiscovering=false;
  private notifiedVersion?:string;
  private installFailureRevision=-1;
  private reportInstallFailure(status:AppUpdateStatus){
@@ -57,6 +60,13 @@ export class ApplicationSettingsController{
    if(focused&&/^(INPUT|SELECT|TEXTAREA)$/.test(focused.tagName))return;
    void this.load(true);
   },4000);
+ }
+ private async discoverRtspCameras():Promise<void>{
+  if(this.rtspDiscovering)return;
+  this.rtspDiscovering=true;this.rtspCamerasError=undefined;this.changed();
+  try{this.rtspCameras=await api.rtspCameras();}
+  catch(error){this.rtspCamerasError=(error as {message?:string})?.message??'查询摄像头失败';}
+  finally{this.rtspDiscovering=false;this.changed();}
  }
  private syncAutomaticCheck():void{
   if(this.disposed||!this.data?.desktopOptions.autoCheckUpdates||!this.data.update.supported){
@@ -255,7 +265,7 @@ export class ApplicationSettingsController{
   const rtspPort=this.number('rtsp-port','RTSP 端口',rtsp.port,value=>this.save(d=>{d.settings.rtsp.port=value;}));
   const rtspBind=this.choice('rtsp-bind','访问范围',rtsp.bind,[{value:'127.0.0.1',label:'仅本机'},{value:'0.0.0.0',label:'局域网'}],value=>this.save(d=>{d.settings.rtsp.bind=value as '127.0.0.1'|'0.0.0.0';}),'局域网访问需在 Windows 防火墙放行该端口。');
   const rtspQuality=this.choice('rtsp-quality','画质',rtsp.quality,[{value:'auto',label:'自动'},{value:'sd',label:'标清'},{value:'hd',label:'高清'}],value=>this.save(d=>{d.settings.rtsp.quality=value as 'auto'|'sd'|'hd';}));
-  const rtspHost=rtsp.bind==='0.0.0.0'?'<本机IP>':'127.0.0.1';
+  const rtspHost=rtsp.bind==='0.0.0.0'?(rtspStatus.host&&rtspStatus.host!=='0.0.0.0'?rtspStatus.host:'<本机IP>'):'127.0.0.1';
   const rtspEndpoint=element('div','settings-mcp-endpoint');
   rtspEndpoint.append(element('span','settings-mcp-address-label','拉流地址'),element('div','settings-mcp-address-value',element('code','settings-mcp-url',`rtsp://${rtspHost}:${rtsp.port}/<摄像头DID>`)));
   rtspCard.append(rtspService,rtspEndpoint,rtspPort,rtspBind,rtspQuality);
@@ -276,6 +286,25 @@ export class ApplicationSettingsController{
     }
     rtspCard.append(list);
    }
+  }
+  const discover=button(this.rtspDiscovering?'查询中…':'发现摄像头','settings-action settings-mcp-button',()=>{void this.discoverRtspCameras();});
+  discover.dataset.focusKey='rtsp-discover';discover.disabled=this.rtspDiscovering;
+  const discoverRow=element('div','settings-mcp-endpoint');
+  discoverRow.append(element('span','settings-mcp-address-label','摄像头地址'),discover);
+  if(this.rtspCamerasError)discoverRow.append(element('span','settings-caption',this.rtspCamerasError));
+  rtspCard.append(discoverRow);
+  if(this.rtspCameras?.length){
+   const found=element('div','settings-mcp-endpoint');
+   found.append(element('span','settings-mcp-address-label','已发现摄像头（每台按 DID 独立成流）'));
+   for(const did of this.rtspCameras){
+    const url=`rtsp://${rtspHost}:${rtsp.port}/${did}`;
+    const row=element('div','settings-mcp-address-value');
+    row.append(element('code','settings-mcp-url',url));
+    const copy=button('复制','settings-action settings-mcp-button',()=>{void navigator.clipboard.writeText(url).then(()=>showToast(document.body,`已复制 ${did} 的拉流地址`,true),()=>showToast(document.body,'复制失败',false));});
+    row.append(copy);
+    found.append(row);
+   }
+   rtspCard.append(found);
   }
   application.append(settingsGroup('启动',startup),settingsGroup('后台与电源',background),settingsGroup('RTSP 串流',rtspCard));
    if(this.error)application.append(element('p','settings-caption',this.error));return application;

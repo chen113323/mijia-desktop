@@ -27,7 +27,9 @@ impl Scope {
         // account identity matches, not only when the Arc pointer is identical.
         (Arc::ptr_eq(&self.cloud, &other.cloud)
             || (self.cloud.credentials.region == other.cloud.credentials.region
-                && self.cloud.credentials.user_id == other.cloud.credentials.user_id))
+                && self.cloud.credentials.user_id == other.cloud.credentials.user_id
+                && self.cloud.credentials.service_id == other.cloud.credentials.service_id
+                && self.cloud.credentials.c_user_id == other.cloud.credentials.c_user_id))
             && self.home == other.home
             && self.model == other.model && self.owner == other.owner
             && self.target == other.target && self.read_only == other.read_only

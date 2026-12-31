@@ -15,15 +15,16 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -53,23 +54,75 @@ const SESSION_IDLE: Duration = Duration::from_secs(60);
 const PLAYING_IDLE: Duration = Duration::from_secs(600);
 /// Maximum size of a single RTSP request line or header line.
 const MAX_LINE: usize = 4096;
+/// A client that stops reading must not block the connection task forever.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Log file cap before rotating to `rtsp.log.1`.
+const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
+fn log_path() -> Option<PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        Some(
+            dirs::data_local_dir()?
+                .join("io.mijiadesktop.client")
+                .join("rtsp.log"),
+        )
+    })
+    .clone()
+}
+
+/// Append a diagnostic line to `rtsp.log` as well as stderr: release builds use
+/// the Windows GUI subsystem, so stderr is not visible anywhere.
 fn elog(msg: impl AsRef<str>) {
-    eprintln!("[rtsp] {}", msg.as_ref());
+    let line = format!(
+        "{} [rtsp] {}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        msg.as_ref()
+    );
+    eprint!("{line}");
+    let Some(path) = log_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > LOG_MAX_BYTES) {
+        let _ = std::fs::rename(&path, path.with_extension("log.1"));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
+    }
 }
 
 fn mask(did: &str) -> String {
-    let n = did.len();
-    if n <= 6 {
+    let chars: Vec<char> = did.chars().collect();
+    if chars.len() <= 6 {
         "***".to_string()
     } else {
-        format!("{}****{}", &did[..4], &did[n - 4..])
+        let head: String = chars[..4].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}****{tail}")
     }
 }
 
 fn next_id() -> u32 {
-    static COUNTER: AtomicU32 = AtomicU32::new(0x1234_5678);
-    COUNTER.fetch_add(0x9e37_79b9, Ordering::Relaxed)
+    static BASE: OnceLock<u32> = OnceLock::new();
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    // Unpredictable per-process base so session ids / SSRCs cannot be guessed.
+    let base = *BASE.get_or_init(rand::random::<u32>);
+    base.wrapping_add(COUNTER.fetch_add(0x9e37_79b9, Ordering::Relaxed))
+}
+
+/// Best-effort primary IPv4 address of this machine (no packet is sent; the
+/// UDP connect only asks the OS which interface would route outbound traffic).
+fn local_ipv4() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then_some(ip)
 }
 
 fn io_error(context: &str, error: impl std::fmt::Display) -> AppError {
@@ -125,12 +178,19 @@ impl Manager {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let error = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(run) = guard.as_ref() {
+            let bind = run.addr.ip();
+            let host = if bind.is_unspecified() {
+                local_ipv4().map(|ip| ip.to_string()).unwrap_or_else(|| "0.0.0.0".to_string())
+            } else {
+                bind.to_string()
+            };
             return serde_json::json!({
                 "state": "running",
                 "port": run.addr.port(),
-                "bind": run.addr.ip().to_string(),
+                "bind": bind.to_string(),
+                "host": host,
                 "error": error,
-                "streams": run.hub.status(&run.addr.ip().to_string(), run.addr.port()),
+                "streams": run.hub.status(&host, run.addr.port()),
             });
         }
         let state = if !settings.enabled {
@@ -306,7 +366,7 @@ struct Stream {
     quality: String,
     params: RwLock<Option<CodecParameters>>,
     params_ready: Notify,
-    tx: broadcast::Sender<Frame>,
+    tx: broadcast::Sender<Arc<Frame>>,
     cancel: CancellationToken,
     subscribers: AtomicUsize,
     /// RTSP connections that currently hold a SETUP session on this stream.
@@ -448,12 +508,12 @@ impl Stream {
         self.last_pts.store(pts, Ordering::Relaxed);
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = "streaming";
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let _ = self.tx.send(Frame {
+        let _ = self.tx.send(Arc::new(Frame {
             pts,
             data: annexb,
             keyframe,
             codec,
-        });
+        }));
     }
 
     fn current_params(&self) -> Option<CodecParameters> {
@@ -901,11 +961,19 @@ impl Request {
     }
 }
 
+enum SessionTransport {
+    /// RTP over the RTSP TCP connection with `$` interleaved framing.
+    Tcp,
+    /// RTP as UDP datagrams to the client's `client_port` (RTCP port is unused).
+    Udp { socket: Arc<UdpSocket>, peer: SocketAddr },
+}
+
 struct ClientSession {
     guard: ConnectionGuard,
     session_id: String,
-    rx: Option<broadcast::Receiver<Frame>>,
+    rx: Option<broadcast::Receiver<Arc<Frame>>>,
     rtp: RtpSender,
+    transport: SessionTransport,
     playing: bool,
     /// New clients (and clients that lagged behind) start at a keyframe so the
     /// decoder never receives frames with missing references.
@@ -932,6 +1000,13 @@ impl ConnectionGuard {
         if !self.subscribed {
             self.stream.attach();
             self.subscribed = true;
+        }
+    }
+
+    fn unsubscribe(&mut self) {
+        if self.subscribed {
+            self.stream.detach();
+            self.subscribed = false;
         }
     }
 }
@@ -1059,17 +1134,21 @@ async fn respond(
         text.push_str("\r\n");
     }
     text.push_str("\r\n");
-    writer
-        .write_all(text.as_bytes())
-        .await
-        .map_err(|e| io_error("rtsp write", e))?;
+    write_with_timeout(writer, text.as_bytes()).await?;
     if !body.is_empty() {
-        writer
-            .write_all(body)
-            .await
-            .map_err(|e| io_error("rtsp write", e))?;
+        write_with_timeout(writer, body).await?;
     }
-    writer.flush().await.map_err(|e| io_error("rtsp flush", e))
+    tokio::time::timeout(WRITE_TIMEOUT, writer.flush())
+        .await
+        .map_err(|_| io_error("rtsp flush", "timeout"))?
+        .map_err(|e| io_error("rtsp flush", e))
+}
+
+async fn write_with_timeout(writer: &mut OwnedWriteHalf, data: &[u8]) -> Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(data))
+        .await
+        .map_err(|_| io_error("rtsp write", "timeout"))?
+        .map_err(|e| io_error("rtsp write", e))
 }
 
 async fn handle_connection(
@@ -1078,6 +1157,7 @@ async fn handle_connection(
     cancel: CancellationToken,
 ) -> Result<()> {
     let local_ip = socket.local_addr().ok().map(|addr| addr.ip());
+    let peer_ip = socket.peer_addr().ok().map(|addr| addr.ip());
     let (read_half, mut writer) = socket.into_split();
     let (request_tx, mut request_rx) = mpsc::channel::<Option<Request>>(8);
     let connection_cancel = cancel.child_token();
@@ -1117,6 +1197,7 @@ async fn handle_connection(
             let stream_cancel = stream.cancel.clone();
             let rx = active.rx.as_mut().expect("playing session has receiver");
             let rtp = &mut active.rtp;
+            let transport = &active.transport;
             let need_keyframe = &mut active.need_keyframe;
             tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -1131,10 +1212,26 @@ async fn handle_connection(
                                 *need_keyframe = false;
                             }
                             let params = if frame.keyframe { stream.current_params() } else { None };
-                            let mut buffer = Vec::with_capacity(frame.data.len() + 128);
-                            rtp.packetize_frame(&frame, params.as_ref(), &mut buffer);
-                            if let Err(error) = writer.write_all(&buffer).await {
-                                return Err(io_error("rtsp write", error));
+                            match transport {
+                                SessionTransport::Tcp => {
+                                    let mut buffer = Vec::with_capacity(frame.data.len() + 256);
+                                    rtp.packetize_frame(frame.as_ref(), params.as_ref(), &mut buffer);
+                                    write_with_timeout(&mut writer, &buffer).await?;
+                                }
+                                SessionTransport::Udp { socket, peer } => {
+                                    let mut packets = Vec::new();
+                                    rtp.packetize_frame_packets(
+                                        frame.as_ref(),
+                                        params.as_ref(),
+                                        &mut packets,
+                                    );
+                                    for packet in &packets {
+                                        if let Err(error) = socket.send_to(packet, *peer).await {
+                                            elog(format!("udp send to {peer} failed: {error}"));
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => { *need_keyframe = true; }
@@ -1162,7 +1259,7 @@ async fn handle_connection(
                     200,
                     "OK",
                     cseq,
-                    &[("Public", "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER")],
+                    &[("Public", "OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, GET_PARAMETER, SET_PARAMETER")],
                     &[],
                 )
                 .await?;
@@ -1238,7 +1335,7 @@ async fn handle_connection(
                     respond(&mut writer, 400, "Bad Request", cseq, &[], &[]).await?;
                     continue;
                 };
-                if !transport.to_ascii_lowercase().contains("tcp") {
+                let Some(parsed) = parse_setup_transport(transport) else {
                     respond(
                         &mut writer,
                         461,
@@ -1249,8 +1346,7 @@ async fn handle_connection(
                     )
                     .await?;
                     continue;
-                }
-                let channels = parse_interleaved(transport).unwrap_or((0, 1));
+                };
                 let Some(stream) = hub.stream(&did) else {
                     let message = "too many concurrent streams";
                     respond(
@@ -1270,11 +1366,53 @@ async fn handle_connection(
                 let guard = ConnectionGuard::new(stream);
                 let session_id = format!("{:08X}", next_id());
                 let ssrc = next_id();
-                let rtp = RtpSender::new(channels.0, ssrc);
-                let reply_transport = format!(
-                    "RTP/AVP/TCP;unicast;interleaved={}-{};ssrc={:08X}",
-                    channels.0, channels.1, ssrc
-                );
+                let (rtp, session_transport, reply_transport) = match parsed {
+                    SetupTransport::Tcp(channel) => {
+                        let reply = format!(
+                            "RTP/AVP/TCP;unicast;interleaved={}-{};ssrc={:08X}",
+                            channel,
+                            channel.wrapping_add(1),
+                            ssrc
+                        );
+                        (RtpSender::new(channel, ssrc), SessionTransport::Tcp, reply)
+                    }
+                    SetupTransport::Udp {
+                        client_rtp,
+                        client_rtcp,
+                    } => {
+                        let bind_ip = local_ip
+                            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                        let socket = match UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await {
+                            Ok(socket) => Arc::new(socket),
+                            Err(error) => {
+                                elog(format!("udp bind on {bind_ip} failed: {error}"));
+                                respond(&mut writer, 500, "Internal Server Error", cseq, &[], &[])
+                                    .await?;
+                                continue;
+                            }
+                        };
+                        let Some(peer_ip) = peer_ip else {
+                            respond(&mut writer, 500, "Internal Server Error", cseq, &[], &[])
+                                .await?;
+                            continue;
+                        };
+                        let server_port = socket.local_addr().map(|addr| addr.port()).unwrap_or(0);
+                        let peer = SocketAddr::new(peer_ip, client_rtp);
+                        let reply = format!(
+                            "RTP/AVP;unicast;client_port={}-{};server_port={}-{};ssrc={:08X}",
+                            client_rtp,
+                            client_rtcp,
+                            server_port,
+                            server_port.wrapping_add(1),
+                            ssrc
+                        );
+                        (
+                            RtpSender::new(0, ssrc),
+                            SessionTransport::Udp { socket, peer },
+                            reply,
+                        )
+                    }
+                };
                 let session_header = format!("{session_id};timeout=60");
                 respond(
                     &mut writer,
@@ -1290,6 +1428,7 @@ async fn handle_connection(
                     session_id,
                     rx: None,
                     rtp,
+                    transport: session_transport,
                     playing: false,
                     need_keyframe: true,
                 });
@@ -1299,12 +1438,9 @@ async fn handle_connection(
                     respond(&mut writer, 454, "Session Not Found", cseq, &[], &[]).await?;
                     continue;
                 };
-                if let Some(requested) = request.header("session") {
-                    let requested = requested.split(';').next().unwrap_or("").trim();
-                    if !requested.is_empty() && requested != active.session_id {
-                        respond(&mut writer, 454, "Session Not Found", cseq, &[], &[]).await?;
-                        continue;
-                    }
+                if !session_header_matches(active, &request) {
+                    respond(&mut writer, 454, "Session Not Found", cseq, &[], &[]).await?;
+                    continue;
                 }
                 if !active.playing {
                     active.rx = Some(active.guard.stream.tx.subscribe());
@@ -1328,8 +1464,36 @@ async fn handle_connection(
                 )
                 .await?;
             }
+            "PAUSE" => {
+                let Some(active) = session.as_mut() else {
+                    respond(&mut writer, 454, "Session Not Found", cseq, &[], &[]).await?;
+                    continue;
+                };
+                if !session_header_matches(active, &request) {
+                    respond(&mut writer, 454, "Session Not Found", cseq, &[], &[]).await?;
+                    continue;
+                }
+                active.rx = None;
+                active.playing = false;
+                active.need_keyframe = true;
+                active.guard.unsubscribe();
+                let session_header = format!("{};timeout=60", active.session_id);
+                respond(
+                    &mut writer,
+                    200,
+                    "OK",
+                    cseq,
+                    &[("Session", &session_header)],
+                    &[],
+                )
+                .await?;
+            }
             "TEARDOWN" => {
                 if let Some(active) = session.as_ref() {
+                    if !session_header_matches(active, &request) {
+                        respond(&mut writer, 454, "Session Not Found", cseq, &[], &[]).await?;
+                        continue;
+                    }
                     let session_header = active.session_id.clone();
                     respond(
                         &mut writer,
@@ -1395,6 +1559,59 @@ fn parse_interleaved(transport: &str) -> Option<(u8, u8)> {
         return Some((first, second));
     }
     None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SetupTransport {
+    Tcp(u8),
+    Udp {
+        client_rtp: u16,
+        client_rtcp: u16,
+    },
+}
+
+/// Parse the client's `Transport` header for SETUP. RTP-over-TCP is preferred
+/// when offered; otherwise a UDP `client_port` pair selects UDP delivery.
+fn parse_setup_transport(transport: &str) -> Option<SetupTransport> {
+    let lower = transport.to_ascii_lowercase();
+    if lower.contains("tcp") {
+        return Some(SetupTransport::Tcp(
+            parse_interleaved(transport).map(|channels| channels.0).unwrap_or(0),
+        ));
+    }
+    parse_client_port(transport).map(|(client_rtp, client_rtcp)| SetupTransport::Udp {
+        client_rtp,
+        client_rtcp,
+    })
+}
+
+fn parse_client_port(transport: &str) -> Option<(u16, u16)> {
+    for part in transport.split(';') {
+        let Some((key, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("client_port") {
+            continue;
+        }
+        let mut parts = value.trim().split('-');
+        let first: u16 = parts.next()?.trim().parse().ok()?;
+        let second: u16 = parts
+            .next()
+            .and_then(|item| item.trim().parse().ok())
+            .unwrap_or(first.wrapping_add(1));
+        return Some((first, second));
+    }
+    None
+}
+
+fn session_header_matches(active: &ClientSession, request: &Request) -> bool {
+    match request.header("session") {
+        Some(value) => {
+            let requested = value.split(';').next().unwrap_or("").trim();
+            requested.is_empty() || requested == active.session_id
+        }
+        None => true,
+    }
 }
 
 /// Remove H.264/H.265 emulation prevention bytes (`00 00 03` → `00 00`).
@@ -1488,8 +1705,27 @@ impl RtpSender {
         }
     }
 
-    /// Packetize one access unit (Annex-B) into interleaved RTP packets.
+    /// Packetize one access unit (Annex-B) into interleaved RTP packets for
+    /// RTP-over-TCP delivery.
     fn packetize_frame(&mut self, frame: &Frame, params: Option<&CodecParameters>, out: &mut Vec<u8>) {
+        let mut packets = Vec::new();
+        self.packetize_frame_packets(frame, params, &mut packets);
+        for packet in &packets {
+            out.push(b'$');
+            out.push(self.channel);
+            out.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+            out.extend_from_slice(packet);
+        }
+    }
+
+    /// Packetize one access unit into raw RTP packets (used for UDP delivery
+    /// and by the interleaved TCP wrapper above).
+    fn packetize_frame_packets(
+        &mut self,
+        frame: &Frame,
+        params: Option<&CodecParameters>,
+        out: &mut Vec<Vec<u8>>,
+    ) {
         let nals = split_annexb(&frame.data);
         let mut units: Vec<&[u8]> = Vec::with_capacity(nals.len() + 3);
         if let Some(params) = params {
@@ -1523,7 +1759,7 @@ impl RtpSender {
         nal: &[u8],
         timestamp: u32,
         marker: bool,
-        out: &mut Vec<u8>,
+        out: &mut Vec<Vec<u8>>,
     ) {
         if nal.is_empty() {
             return;
@@ -1590,22 +1826,20 @@ impl RtpSender {
         }
     }
 
-    fn packet(&mut self, timestamp: u32, marker: bool, payload: &[u8], out: &mut Vec<u8>) {
-        let length = 12 + payload.len();
-        out.push(b'$');
-        out.push(self.channel);
-        out.extend_from_slice(&(length as u16).to_be_bytes());
-        out.push(0x80);
-        out.push(if marker {
+    fn packet(&mut self, timestamp: u32, marker: bool, payload: &[u8], out: &mut Vec<Vec<u8>>) {
+        let mut packet = Vec::with_capacity(12 + payload.len());
+        packet.push(0x80);
+        packet.push(if marker {
             0x80 | RTP_PAYLOAD_TYPE
         } else {
             RTP_PAYLOAD_TYPE
         });
-        out.extend_from_slice(&self.seq.to_be_bytes());
+        packet.extend_from_slice(&self.seq.to_be_bytes());
         self.seq = self.seq.wrapping_add(1);
-        out.extend_from_slice(&timestamp.to_be_bytes());
-        out.extend_from_slice(&self.ssrc.to_be_bytes());
-        out.extend_from_slice(payload);
+        packet.extend_from_slice(&timestamp.to_be_bytes());
+        packet.extend_from_slice(&self.ssrc.to_be_bytes());
+        packet.extend_from_slice(payload);
+        out.push(packet);
     }
 }
 
@@ -2062,20 +2296,185 @@ mod tests {
         cancel.cancel();
     }
 
+    #[test]
+    fn mask_and_setup_transport_parsing() {
+        assert_eq!(mask("9876543210"), "9876****3210");
+        assert_eq!(mask("123456"), "***");
+        // Multi-byte characters must not panic on byte slicing.
+        assert_eq!(mask("摄像头摄像头摄像头"), "摄像头摄****头摄像头");
+        assert_eq!(
+            parse_setup_transport("RTP/AVP/TCP;unicast;interleaved=2-3"),
+            Some(SetupTransport::Tcp(2))
+        );
+        assert_eq!(
+            parse_setup_transport("RTP/AVP;unicast;client_port=5000-5001"),
+            Some(SetupTransport::Udp {
+                client_rtp: 5000,
+                client_rtcp: 5001
+            })
+        );
+        assert_eq!(
+            parse_setup_transport("RTP/AVP/UDP;unicast;client_port=6000"),
+            Some(SetupTransport::Udp {
+                client_rtp: 6000,
+                client_rtcp: 6001
+            })
+        );
+        assert_eq!(parse_setup_transport("RTP/AVP;multicast"), None);
+    }
+
     #[tokio::test]
-    async fn udp_transport_is_rejected_with_461() {
+    async fn rtsp_setup_accepts_udp_and_sends_rtp_datagrams() {
         let hub = Arc::new(Hub::new("hd".to_string(), Arc::new(camera::Connections::default())));
+        let stream = Arc::new(Stream::new("123456", "hd"));
+        hub.streams
+            .lock()
+            .unwrap()
+            .insert("123456".to_string(), stream.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let cancel = CancellationToken::new();
-        tokio::spawn(accept_loop(listener, hub, cancel.clone()));
+        tokio::spawn(accept_loop(listener, hub.clone(), cancel.clone()));
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_port = client_udp.local_addr().unwrap().port();
         let mut client = TcpStream::connect(addr).await.unwrap();
+
+        let setup = format!(
+            "SETUP rtsp://127.0.0.1/123456/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP;unicast;client_port={client_port}-{}\r\n\r\n",
+            client_port + 1
+        );
+        client.write_all(setup.as_bytes()).await.unwrap();
+        let (status, head, _) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+        assert!(head.contains(&format!("client_port={client_port}-{}", client_port + 1)), "{head}");
+        assert!(head.contains("server_port="), "{head}");
+        let session = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Session:"))
+            .and_then(|value| value.split(';').next())
+            .unwrap()
+            .trim()
+            .to_string();
+        let play = format!(
+            "PLAY rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 2\r\nSession: {session}\r\n\r\n"
+        );
+        client.write_all(play.as_bytes()).await.unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+
+        let sps = [0x67u8, 0x42, 0x00, 0x1f, 0xaa];
+        let pps = [0x68u8, 0xce, 0x3c, 0x80];
+        let idr = [0x65u8, 1, 2, 3, 4];
+        stream.publish(90000, keyframe_annexb(&sps, &pps, &idr), Codec::H264);
+
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut buffer = [0u8; 2048];
+        while seen.len() < 3 {
+            let (length, _) = tokio::time::timeout_at(deadline, client_udp.recv_from(&mut buffer))
+                .await
+                .expect("udp rtp timeout")
+                .unwrap();
+            let packet = &buffer[..length];
+            assert!(packet.len() > 12);
+            assert_eq!(packet[0] >> 6, 2);
+            assert_eq!(packet[1] & 0x7f, RTP_PAYLOAD_TYPE);
+            seen.push(packet[12] & 0x1f);
+        }
+        assert_eq!(seen, vec![7, 8, 5]);
+
+        let teardown = format!(
+            "TEARDOWN rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 3\r\nSession: {session}\r\n\r\n"
+        );
+        client.write_all(teardown.as_bytes()).await.unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn rtsp_pause_stops_rtp_and_rejects_wrong_session() {
+        let hub = Arc::new(Hub::new("hd".to_string(), Arc::new(camera::Connections::default())));
+        let stream = Arc::new(Stream::new("123456", "hd"));
+        hub.streams
+            .lock()
+            .unwrap()
+            .insert("123456".to_string(), stream.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        tokio::spawn(accept_loop(listener, hub.clone(), cancel.clone()));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let sps = [0x67u8, 0x42, 0x00, 0x1f, 0xaa];
+        let pps = [0x68u8, 0xce, 0x3c, 0x80];
+        let idr = [0x65u8, 1, 2, 3, 4];
+        stream.publish(90000, keyframe_annexb(&sps, &pps, &idr), Codec::H264);
+
         client
-            .write_all(b"SETUP rtsp://127.0.0.1/123456/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP;unicast;client_port=5000-5001\r\n\r\n")
+            .write_all(b"SETUP rtsp://127.0.0.1/123456/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
+            .await
+            .unwrap();
+        let (status, head, _) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+        let session = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Session:"))
+            .and_then(|value| value.split(';').next())
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Wrong session id is rejected for PLAY, PAUSE and TEARDOWN.
+        client
+            .write_all(b"PLAY rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 2\r\nSession: DEADBEEF\r\n\r\n")
             .await
             .unwrap();
         let (status, _, _) = read_response(&mut client).await;
-        assert_eq!(status, 461);
+        assert_eq!(status, 454);
+
+        let play = format!(
+            "PLAY rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 3\r\nSession: {session}\r\n\r\n"
+        );
+        client.write_all(play.as_bytes()).await.unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+
+        let pause = format!(
+            "PAUSE rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 4\r\nSession: {session}\r\n\r\n"
+        );
+        client.write_all(pause.as_bytes()).await.unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+
+        stream.publish(90000, keyframe_annexb(&sps, &pps, &idr), Codec::H264);
+        let mut probe = [0u8; 4];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), client.read_exact(&mut probe))
+                .await
+                .is_err(),
+            "PAUSE must stop RTP delivery"
+        );
+
+        let play = format!(
+            "PLAY rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 5\r\nSession: {session}\r\n\r\n"
+        );
+        client.write_all(play.as_bytes()).await.unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+        stream.publish(90000, keyframe_annexb(&sps, &pps, &idr), Codec::H264);
+        let mut header = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut header))
+            .await
+            .expect("rtp after resume")
+            .unwrap();
+        assert_eq!(header[0], b'$');
+
+        let teardown = format!(
+            "TEARDOWN rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 6\r\nSession: WRONG\r\n\r\n"
+        );
+        client.write_all(teardown.as_bytes()).await.unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 454);
         cancel.cancel();
     }
 }
