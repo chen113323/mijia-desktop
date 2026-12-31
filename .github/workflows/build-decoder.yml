@@ -24,8 +24,14 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: .node-version
+      - name: Restore cached decoder
+        id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: src-tauri/media-decoder
+          key: decoder-windows-${{ matrix.arch }}-v1
       - name: Install the Windows x64 cross compiler
-        if: matrix.arch == 'x64'
+        if: matrix.arch == 'x64' && steps.cache.outputs.cache-hit != 'true'
         run: |
           # MinGW and NASM are in Ubuntu's archive. Scope APT to the runner's Ubuntu mirrors.
           ubuntu_sources=(
@@ -35,6 +41,7 @@ jobs:
           sudo apt-get "${ubuntu_sources[@]}" update -q
           sudo apt-get "${ubuntu_sources[@]}" install -y --no-install-recommends gcc-mingw-w64-x86-64-win32 nasm
       - name: Build and verify the pinned LGPL decoder
+        if: steps.cache.outputs.cache-hit != 'true'
         run: bash scripts/build-media-decoder-linux.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

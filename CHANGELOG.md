@@ -1,5 +1,25 @@
 # 更新日志
 
+## 0.1.11 — 2026-12-31（fork）
+
+Fork 版本（chen113323/mijia-desktop），在上游 0.1.10 基础上增加内置 RTSP 服务并修复审计问题。
+
+### 内置 RTSP 服务
+- 设置页「RTSP 串流」：开关、端口、访问范围（仅本机/局域网）、画质、状态与活跃流列表、复制地址、「发现摄像头」列出 DID；配置独立存于 `rtsp-settings-v1.json`，不破坏官方 0.1.10 设置文件。
+- 纯 Rust RTSP/1.0 服务端：按需拉流、空闲 60 秒停流、最多 32 连接 / 16 路流；支持 RTP-over-TCP（interleaved）与 RTP-over-UDP（成对 RTP/RTCP 端口、RTCP SR 保活）；H.264 与 H.265 透传；PLAY/PAUSE/TEARDOWN 会话校验与关键帧起播。
+- 与桌面端共享摄像头会话（镜像/owner），登出/切账号/切家庭自动停止 RTSP 流。
+- 诊断工具 `mijia-rtsp`（headless 特性）与 `--list` 列出摄像头 DID。
+
+### 审计修复（0.1.11）
+- 跳过客户端回传的 `$` interleaved RTCP 帧，避免被当作 RTSP 文本解析导致 501/断流。
+- worker 对 `notLoggedIn`/`deviceNotFound`/`unsupported` 永久错误不再无限重试。
+- `demux_ts` 改为有状态 `Demux`，跨 media chunk 保留未满 188 字节的 TS 包并统计同步错误。
+- 日志改为常开句柄 + 互斥轮转、高频错误限速、home id 脱敏。
+- 启动失败回滚后把旧 RTSP 设置写回磁盘；改画质不再踢掉在线客户端（新画质对后续拉流生效）。
+- `Frame` 预切 NAL 范围，避免每个客户端重复扫描 Annex-B。
+- Session 头严格校验、Transport 协议字段解析、端口对溢出边界、`rtsp_cameras` 30 秒超时、设置文件读取错误日志。
+- CI：解码器缓存与上游 `build-decoder.yml` 共享、broker 缺失硬失败、action 固定 SHA、tag 推送自动发布便携包。
+
 ## 0.1.10 — 2026-12-25
 
 ### 家庭场景与耗材
