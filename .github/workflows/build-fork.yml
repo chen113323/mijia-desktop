@@ -41,7 +41,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: src-tauri/media-decoder
-          key: decoder-windows-x64-${{ hashFiles('native/media-decoder.json', 'native/build-decoder.sh', 'scripts/build-media-decoder-linux.sh', 'scripts/media-decoder-files.mjs', 'scripts/write-media-decoder-manifest.mjs') }}
+          key: decoder-windows-x64-v1
       - name: Install the Windows x64 cross compiler
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -56,7 +56,6 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: bash scripts/build-media-decoder-linux.sh
       - name: Upload decoder artifact
-        if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-x64-decoder
@@ -90,7 +89,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: src-tauri/media-decoder
-          key: decoder-windows-x64-${{ hashFiles('native/media-decoder.json', 'native/build-decoder.sh', 'scripts/build-media-decoder-linux.sh', 'scripts/media-decoder-files.mjs', 'scripts/write-media-decoder-manifest.mjs') }}
+          key: decoder-windows-x64-v1
       - name: Download decoder artifact
         if: steps.decoder.outputs.cache-hit != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
