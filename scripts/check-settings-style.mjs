@@ -485,7 +485,7 @@ try{
   const rows=[...document.querySelectorAll('.settings-content .settings-row')];
   return rows.length>=4&&rows.every(row=>{
    const label=row.querySelector('.settings-row-label');
-   const action=row.querySelector(':scope > :is(.settings-toggle,.settings-action,.settings-select)');
+   const action=row.querySelector(':scope > :is(.settings-toggle,.settings-action,.settings-select,.settings-number)');
    const text=label.getBoundingClientRect(),control=action.getBoundingClientRect();
    const range=document.createRange();range.selectNodeContents(label);
    return Math.abs((text.top+text.bottom-control.top-control.bottom)/2)<1
