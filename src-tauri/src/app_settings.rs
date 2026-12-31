@@ -359,7 +359,11 @@ fn read_rtsp_file(path: &std::path::Path) -> Option<RtspSettings> {
                 None
             }
         },
-        Err(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!("[settings] failed to read RTSP settings file: {error}");
+            None
+        }
     }
 }
 

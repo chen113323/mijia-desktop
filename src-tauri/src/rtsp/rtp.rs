@@ -16,6 +16,30 @@ pub(super) struct Frame {
     pub(super) data: Vec<u8>,
     pub(super) keyframe: bool,
     pub(super) codec: Codec,
+    /// Byte ranges of the NAL units inside `data` (start codes stripped),
+    /// computed once in `Stream::publish` so every client does not re-scan the
+    /// Annex-B stream.
+    pub(super) nals: Vec<(usize, usize)>,
+}
+
+impl Frame {
+    #[cfg(test)]
+    pub(super) fn new(pts: u32, data: Vec<u8>, keyframe: bool, codec: Codec) -> Self {
+        let nals = split_annexb(&data)
+            .into_iter()
+            .map(|nal| {
+                let start = nal.as_ptr() as usize - data.as_ptr() as usize;
+                (start, start + nal.len())
+            })
+            .collect();
+        Self {
+            pts,
+            data,
+            keyframe,
+            codec,
+            nals,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -67,7 +91,11 @@ impl RtpSender {
         params: Option<&CodecParameters>,
         out: &mut Vec<Vec<u8>>,
     ) {
-        let nals = split_annexb(&frame.data);
+        let nals: Vec<&[u8]> = frame
+            .nals
+            .iter()
+            .filter_map(|&(start, end)| frame.data.get(start..end))
+            .collect();
         let mut units: Vec<&[u8]> = Vec::with_capacity(nals.len() + 3);
         if let Some(params) = params {
             if let Some(vps) = params.vps.as_deref() {

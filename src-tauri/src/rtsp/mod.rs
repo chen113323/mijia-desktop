@@ -51,7 +51,7 @@ mod tests;
 
 use protocol::handle_connection;
 use rtp::{split_annexb, Codec, CodecParameters, Frame};
-use ts::demux_ts;
+use ts::Demux;
 
 const DESCRIBE_WAIT: Duration = Duration::from_secs(15);
 /// On-demand streaming: a camera session is closed after this long without any
@@ -86,29 +86,61 @@ fn log_path() -> Option<PathBuf> {
 }
 
 /// Append a diagnostic line to `rtsp.log` as well as stderr: release builds use
-/// the Windows GUI subsystem, so stderr is not visible anywhere.
+/// the Windows GUI subsystem, so stderr is not visible anywhere. The log file
+/// handle is kept open for the process lifetime (rotated at `LOG_MAX_BYTES`)
+/// and all writes/rotations are serialized by a mutex.
 fn elog(msg: impl AsRef<str>) {
     let line = format!(
         "{} [rtsp] {}\n",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         msg.as_ref()
     );
-    eprint!("{line}");
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(line.as_bytes());
     let Some(path) = log_path() else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    static FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+    let mut guard = FILE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let open = |path: &std::path::Path| {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+    };
+    if guard.is_none() {
+        *guard = open(&path);
     }
     if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > LOG_MAX_BYTES) {
+        *guard = None;
         let _ = std::fs::rename(&path, path.with_extension("log.1"));
+        *guard = open(&path);
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        use std::io::Write;
+    if let Some(file) = guard.as_mut() {
         let _ = file.write_all(line.as_bytes());
     }
+}
+
+/// Rate-limited logging for noisy per-frame/per-client error paths: at most one
+/// line per key per interval.
+pub(super) fn elog_throttled(
+    key: &'static str,
+    interval: Duration,
+    msg: impl FnOnce() -> String,
+) {
+    static LAST: OnceLock<Mutex<HashMap<&'static str, Instant>>> = OnceLock::new();
+    let mut map = LAST
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if map.get(key).is_some_and(|last| now.duration_since(*last) < interval) {
+        return;
+    }
+    map.insert(key, now);
+    drop(map);
+    elog(msg());
 }
 
 fn mask(did: &str) -> String {
@@ -264,7 +296,7 @@ impl Manager {
             Err(error) => {
                 elog(format!("start failed: {}", error.message));
                 let mut rolled_back = false;
-                if let Some(old) = previous.filter(|old| old.enabled) {
+                if let Some(old) = previous.clone().filter(|old| old.enabled) {
                     match start(&old, self.connections.clone()).await {
                         Ok(run) => {
                             elog(format!(
@@ -277,6 +309,23 @@ impl Manager {
                         }
                         Err(rollback) => {
                             elog(format!("rollback failed: {}", rollback.message));
+                        }
+                    }
+                }
+                // Keep the persisted settings in sync with the running server:
+                // otherwise the UI would show the failed port/bind while the
+                // old configuration is actually serving.
+                if rolled_back {
+                    if let Some(old) = previous.as_ref() {
+                        let mut value = self.settings.get();
+                        if value.rtsp != *old {
+                            value.rtsp = old.clone();
+                            if let Err(error) = self.settings.save(value) {
+                                elog(format!(
+                                    "failed to persist rolled-back rtsp settings: {}",
+                                    error.message
+                                ));
+                            }
                         }
                     }
                 }
@@ -498,11 +547,19 @@ impl Stream {
         self.last_pts.store(pts, Ordering::Relaxed);
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = "streaming";
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let ranges: Vec<(usize, usize)> = nals
+            .iter()
+            .map(|nal| {
+                let start = nal.as_ptr() as usize - annexb.as_ptr() as usize;
+                (start, start + nal.len())
+            })
+            .collect();
         let _ = self.tx.send(Arc::new(Frame {
             pts,
             data: annexb,
             keyframe,
             codec,
+            nals: ranges,
         }));
     }
 
@@ -581,22 +638,15 @@ impl Hub {
 
     /// Change the preferred quality: update the setting and restart all camera
     /// streams at the new quality without rebinding the RTSP listener.
+    /// Change the preferred quality for new streams. Streams that are already
+    /// running keep their current quality (and their connected clients) until
+    /// they go idle and are stopped by the reaper; the next DESCRIBE/SETUP
+    /// creates a stream with the new quality.
     fn change_quality(&self, quality: &str) {
         *self.quality.write().unwrap_or_else(|e| e.into_inner()) = quality.to_string();
-        let streams: Vec<Arc<Stream>> = self
-            .streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .map(|(_, stream)| stream)
-            .collect();
-        for stream in streams {
-            elog(format!(
-                "quality changed to {quality}, restarting did={}",
-                mask(&stream.did)
-            ));
-            stream.cancel.cancel();
-        }
+        elog(format!(
+            "quality changed to {quality}; applies to new streams (existing streams keep their current quality until idle)"
+        ));
     }
 
     /// On-demand: stop camera sessions that have had no RTSP client for IDLE_TTL.
@@ -681,7 +731,7 @@ async fn camera_dids() -> Result<Vec<String>> {
             }
             Err(error) => elog(format!(
                 "devices({}) failed: [{}] {}",
-                home.id, error.kind, error.message
+                mask(&home.id), error.kind, error.message
             )),
         }
     }
@@ -690,7 +740,9 @@ async fn camera_dids() -> Result<Vec<String>> {
 
 /// List DIDs of cameras visible to the logged-in account (diagnostics).
 pub async fn discover_cameras() -> Result<Vec<String>> {
-    camera_dids().await
+    tokio::time::timeout(Duration::from_secs(30), camera_dids())
+        .await
+        .map_err(|_| AppError::new("deviceLookupTimeout", "查询摄像头超时", true))?
 }
 
 async fn find_device(cloud: &Arc<Cloud>, did: &str) -> Result<(Home, Device)> {
@@ -707,6 +759,15 @@ async fn find_device(cloud: &Arc<Cloud>, did: &str) -> Result<(Home, Device)> {
         format!("设备 {} 不在当前账号的任何家庭中", mask(did)),
         false,
     ))
+}
+
+/// Errors that reconnecting cannot fix (logged out, unknown device, not a
+/// camera): the worker stops instead of retrying forever.
+fn is_permanent_error(error: &AppError) -> bool {
+    matches!(
+        error.kind.as_str(),
+        "notLoggedIn" | "deviceNotFound" | "unsupported"
+    )
 }
 
 /// Reconnecting worker: opens the camera session and feeds frames to the hub.
@@ -752,6 +813,17 @@ async fn worker(hub: Arc<Hub>, stream: Arc<Stream>, connections: Arc<camera::Con
                     error.message
                 ));
                 stream.set_state("error", Some(format!("[{}] {}", error.kind, error.message)));
+                // Permanent errors cannot be fixed by reconnecting; stop the
+                // worker (and drop the stream) instead of retrying every 30s
+                // and burning cloud quota while a client keeps the session.
+                if is_permanent_error(&error) {
+                    elog(format!(
+                        "stream {} stopped: permanent error [{}]",
+                        mask(&stream.did),
+                        error.kind
+                    ));
+                    break;
+                }
                 if produced || error.kind == "cameraInUse" {
                     backoff = 1;
                 }
@@ -857,6 +929,7 @@ async fn run_session(
         stream.quality,
         if mirrored { "mirror" } else { "owner" }
     ));
+    let mut demux = Demux::default();
     let outcome: Result<()> = 'session: loop {
         if cancel.is_cancelled() {
             break Ok(());
@@ -870,16 +943,24 @@ async fn run_session(
                 "media" => {
                     let Some(data) = event.data.as_deref() else { continue };
                     let Ok(bytes) = STANDARD.decode(data) else {
-                        elog("warn: media chunk base64 decode failed");
+                        elog_throttled("media-decode", Duration::from_secs(5), || {
+                            "warn: media chunk base64 decode failed".to_string()
+                        });
                         continue;
                     };
                     let codec = match event.codec {
                         Some("hevc") => Codec::Hevc,
                         _ => Codec::H264,
                     };
-                    for (pts, annexb) in demux_ts(&bytes) {
+                    for (pts, annexb) in demux.push(&bytes) {
                         *produced = true;
                         stream.publish(pts, annexb, codec);
+                    }
+                    let sync_errors = demux.take_sync_errors();
+                    if sync_errors > 0 {
+                        elog_throttled("ts-sync", Duration::from_secs(5), || {
+                            format!("warn: {sync_errors} TS packets lost 0x47 sync")
+                        });
                     }
                 }
                 "error" => {
@@ -901,7 +982,7 @@ async fn run_session(
 }
 
 // ---------------------------------------------------------------------------
-// RTSP protocol (RTP-over-TCP only)
+// Connection accept loop
 // ---------------------------------------------------------------------------
 
 async fn accept_loop(listener: TcpListener, hub: Arc<Hub>, cancel: CancellationToken) {

@@ -2,7 +2,7 @@ use super::protocol::{
     bind_udp_pair, did_from_uri, parse_interleaved, parse_setup_transport, sdp, SetupTransport,
 };
 use super::rtp::{split_annexb, Codec, CodecParameters, Frame, RtpSender, RTP_PAYLOAD_TYPE};
-use super::ts::demux_ts;
+use super::ts::{demux_ts, Demux};
 use super::*;
 use crate::camera::ts::Mux;
 use std::net::{IpAddr, Ipv4Addr};
@@ -35,12 +35,12 @@ use tokio::net::{TcpListener, TcpStream};
         let mut sender = RtpSender::new(0, 0x1122_3344);
         let mut nal = vec![0x65];
         nal.extend(std::iter::repeat(0xaa).take(4000));
-        let frame = Frame {
-            pts: 90000,
-            data: [&[0, 0, 0, 1][..], &nal].concat(),
-            keyframe: true,
-            codec: Codec::H264,
-        };
+        let frame = Frame::new(
+            90000,
+            [&[0, 0, 0, 1][..], &nal].concat(),
+            true,
+            Codec::H264,
+        );
         let mut out = Vec::new();
         sender.packetize_frame(&frame, None, &mut out);
         // 4001-byte NAL -> 3 FU-A fragments
@@ -69,18 +69,14 @@ use tokio::net::{TcpListener, TcpStream};
         let pps = [0x44u8, 0x01, 0xc1, 0x72];
         let mut idr = vec![0x26u8, 0x01];
         idr.extend(std::iter::repeat(0xbb).take(5000));
-        let frame = Frame {
-            pts: 90000,
-            data: keyframe_annexb(&vps, &sps, &pps).into_iter().chain(
-                std::iter::once(0u8)
-                    .chain(std::iter::once(0u8))
-                    .chain(std::iter::once(0u8))
-                    .chain(std::iter::once(1u8))
-                    .chain(idr.iter().copied()),
-            ).collect(),
-            keyframe: true,
-            codec: Codec::Hevc,
-        };
+        let data: Vec<u8> = keyframe_annexb(&vps, &sps, &pps).into_iter().chain(
+            std::iter::once(0u8)
+                .chain(std::iter::once(0u8))
+                .chain(std::iter::once(0u8))
+                .chain(std::iter::once(1u8))
+                .chain(idr.iter().copied()),
+        ).collect();
+        let frame = Frame::new(90000, data, true, Codec::Hevc);
         let params = CodecParameters {
             codec: Codec::Hevc,
             vps: Some(vps.to_vec()),
@@ -489,12 +485,12 @@ use tokio::net::{TcpListener, TcpStream};
     #[test]
     fn sender_report_has_sr_header_and_counters() {
         let mut sender = RtpSender::new(0, 0x1122_3344);
-        let frame = Frame {
-            pts: 90000,
-            data: keyframe_annexb(&[0x67, 0x42, 0x00, 0x1f], &[0x68, 0xce], &[0x65, 1, 2, 3, 4]),
-            keyframe: true,
-            codec: Codec::H264,
-        };
+        let frame = Frame::new(
+            90000,
+            keyframe_annexb(&[0x67, 0x42, 0x00, 0x1f], &[0x68, 0xce], &[0x65, 1, 2, 3, 4]),
+            true,
+            Codec::H264,
+        );
         let mut out = Vec::new();
         sender.packetize_frame(&frame, None, &mut out);
         let report = sender.sender_report(90000);
@@ -601,6 +597,150 @@ use tokio::net::{TcpListener, TcpStream};
             "TEARDOWN rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 6\r\nSession: WRONG\r\n\r\n"
         );
         client.write_all(teardown.as_bytes()).await.unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 454);
+        cancel.cancel();
+    }
+
+    #[test]
+    fn interleaved_parser_and_session_rules_are_strict() {
+        assert_eq!(parse_interleaved("RTP/AVP/TCP;unicast;interleaved=254-255"), Some((254, 255)));
+        assert_eq!(parse_interleaved("RTP/AVP/TCP;unicast;interleaved=255"), None);
+        assert_eq!(parse_interleaved("RTP/AVP/TCP;unicast;interleaved=255-0"), Some((255, 0)));
+        assert_eq!(
+            parse_setup_transport("RTP/AVP;unicast;destination=tcp.example;client_port=5000-5001"),
+            Some(SetupTransport::Udp { client_rtp: 5000, client_rtcp: 5001 })
+        );
+        assert_eq!(parse_setup_transport("RTP/AVP;unicast;interleaved=0-1"), Some(SetupTransport::Tcp(0)));
+        assert_eq!(parse_setup_transport("RTP/AVP/TCP;unicast"), Some(SetupTransport::Tcp(0)));
+        assert_eq!(parse_setup_transport("RTP/AVP/UDP;unicast;client_port=65535"), None);
+    }
+
+    #[test]
+    fn permanent_errors_stop_the_worker() {
+        assert!(is_permanent_error(&AppError::new("notLoggedIn", "x", false)));
+        assert!(is_permanent_error(&AppError::new("deviceNotFound", "x", false)));
+        assert!(is_permanent_error(&AppError::new("unsupported", "x", false)));
+        assert!(!is_permanent_error(&AppError::new("cameraInUse", "x", false)));
+        assert!(!is_permanent_error(&AppError::new("videoError", "x", true)));
+        assert!(!is_permanent_error(&AppError::new("rtspIo", "x", false)));
+    }
+
+    #[test]
+    fn demux_keeps_partial_ts_packets_across_chunks() {
+        let frame = [0, 0, 0, 1, 0x65, 9, 8, 7, 6];
+        let ts = Mux::default().video(4, 0, &frame, true).unwrap();
+        let mut demux = Demux::default();
+        // Split inside the first 188-byte TS packet.
+        assert!(demux.push(&ts[..100]).is_empty());
+        let frames = demux.push(&ts[100..]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].1, frame);
+        assert_eq!(demux.take_sync_errors(), 0);
+    }
+
+    #[test]
+    fn demux_counts_sync_errors() {
+        let mut demux = Demux::default();
+        assert!(demux.push(&[0u8; 188]).is_empty());
+        assert_eq!(demux.take_sync_errors(), 1);
+        assert_eq!(demux.take_sync_errors(), 0);
+    }
+
+    #[test]
+    fn change_quality_keeps_existing_streams_running() {
+        let hub = Arc::new(Hub::new("hd".to_string(), Arc::new(camera::Connections::default())));
+        let stream = Arc::new(Stream::new("123456", "hd"));
+        hub.streams
+            .lock()
+            .unwrap()
+            .insert("123456".to_string(), stream.clone());
+        hub.change_quality("sd");
+        assert_eq!(*hub.quality.read().unwrap(), "sd");
+        assert!(!stream.cancel.is_cancelled(), "existing stream must not be cancelled");
+        assert!(hub.streams.lock().unwrap().contains_key("123456"));
+    }
+
+    #[tokio::test]
+    async fn interleaved_rtcp_frames_do_not_break_request_parsing() {
+        let hub = Arc::new(Hub::new("hd".to_string(), Arc::new(camera::Connections::default())));
+        let stream = Arc::new(Stream::new("123456", "hd"));
+        hub.streams
+            .lock()
+            .unwrap()
+            .insert("123456".to_string(), stream.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        tokio::spawn(accept_loop(listener, hub.clone(), cancel.clone()));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+
+        // SETUP + PLAY over TCP interleaved.
+        client
+            .write_all(b"SETUP rtsp://127.0.0.1/123456/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
+            .await
+            .unwrap();
+        let (status, head, _) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+        let session = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Session:"))
+            .and_then(|value| value.split(';').next())
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // A client RTCP Receiver Report sent interleaved on channel 1.
+        let rr = [0x80u8, 201, 0, 1, 0, 0, 0, 0];
+        let mut interleaved = vec![b'$', 1];
+        interleaved.extend_from_slice(&(rr.len() as u16).to_be_bytes());
+        interleaved.extend_from_slice(&rr);
+        client.write_all(&interleaved).await.unwrap();
+        // A large RTCP compound packet (> MAX_LINE) without any newline must not
+        // trigger "line too long" and close the connection.
+        let big = vec![0u8; 5000];
+        let mut interleaved = vec![b'$', 1];
+        interleaved.extend_from_slice(&(big.len() as u16).to_be_bytes());
+        interleaved.extend_from_slice(&big);
+        client.write_all(&interleaved).await.unwrap();
+
+        let play = format!(
+            "PLAY rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 2\r\nSession: {session}\r\n\r\n"
+        );
+        client.write_all(play.as_bytes()).await.unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+
+        let options = "OPTIONS rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 3\r\n\r\n";
+        client.write_all(options.as_bytes()).await.unwrap();
+        let (status, head, _) = read_response(&mut client).await;
+        assert_eq!(status, 200, "interleaved RTCP must be skipped, not parsed as RTSP: {head}");
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn missing_session_header_is_rejected() {
+        let hub = Arc::new(Hub::new("hd".to_string(), Arc::new(camera::Connections::default())));
+        let stream = Arc::new(Stream::new("123456", "hd"));
+        hub.streams
+            .lock()
+            .unwrap()
+            .insert("123456".to_string(), stream.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        tokio::spawn(accept_loop(listener, hub.clone(), cancel.clone()));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"SETUP rtsp://127.0.0.1/123456/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
+            .await
+            .unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+        client
+            .write_all(b"PLAY rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+            .await
+            .unwrap();
         let (status, _, _) = read_response(&mut client).await;
         assert_eq!(status, 454);
         cancel.cancel();

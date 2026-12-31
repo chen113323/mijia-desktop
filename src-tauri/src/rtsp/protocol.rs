@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::rtp::{Codec, CodecParameters, Frame, RtpSender, RTP_PAYLOAD_TYPE};
 use super::{
-    elog, io_error, next_id, Hub, Stream, DESCRIBE_WAIT, MAX_LINE, PLAYING_IDLE, SESSION_IDLE,
-    WRITE_TIMEOUT,
+    elog, elog_throttled, io_error, next_id, Hub, Stream, DESCRIBE_WAIT, MAX_LINE, PLAYING_IDLE,
+    SESSION_IDLE, WRITE_TIMEOUT,
 };
 use crate::error::Result;
 
@@ -145,9 +145,34 @@ async fn read_line_limited(
     }
 }
 
+/// Consume a client-to-server interleaved frame (`$` + channel + 2-byte length
+/// + payload, used for RTCP RR/SDES when RTP runs over the RTSP TCP socket).
+/// Returns `true` when one frame was skipped. Without this the binary data
+/// would be parsed as RTSP text, producing bogus 501 replies or a "line too
+/// long" error that closes a healthy player connection.
+async fn skip_interleaved(reader: &mut BufReader<OwnedReadHalf>) -> std::io::Result<bool> {
+    let available = reader.fill_buf().await?;
+    if available.first() != Some(&b'$') {
+        return Ok(false);
+    }
+    reader.consume(1);
+    let mut header = [0u8; 3];
+    reader.read_exact(&mut header).await?;
+    let length = u16::from_be_bytes([header[1], header[2]]) as usize;
+    let mut remaining = length;
+    let mut scratch = [0u8; 512];
+    while remaining > 0 {
+        let take = remaining.min(scratch.len());
+        reader.read_exact(&mut scratch[..take]).await?;
+        remaining -= take;
+    }
+    Ok(true)
+}
+
 async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> std::io::Result<Option<Request>> {
     let mut line = String::new();
     loop {
+        while skip_interleaved(reader).await? {}
         if read_line_limited(reader, &mut line, MAX_LINE).await? == 0 {
             return Ok(None);
         }
@@ -290,7 +315,9 @@ pub(super) async fn handle_connection(
                     if let SessionTransport::Udp { socket, peer_rtcp, .. } = transport {
                         let report = rtp.sender_report(stream.last_pts.load(Ordering::Relaxed));
                         if let Err(error) = socket.send_to(&report, *peer_rtcp).await {
-                            elog(format!("rtcp send to {peer_rtcp} failed: {error}"));
+                            elog_throttled("rtcp-send", std::time::Duration::from_secs(5), || {
+                                format!("rtcp send to {peer_rtcp} failed: {error}")
+                            });
                         }
                     }
                     next_rtcp = tokio::time::Instant::now() + RTCP_INTERVAL;
@@ -320,7 +347,11 @@ pub(super) async fn handle_connection(
                                     );
                                     for packet in &packets {
                                         if let Err(error) = socket.send_to(packet, *peer).await {
-                                            elog(format!("udp send to {peer} failed: {error}"));
+                                            elog_throttled(
+                                                "udp-send",
+                                                std::time::Duration::from_secs(5),
+                                                || format!("udp send to {peer} failed: {error}"),
+                                            );
                                             break;
                                         }
                                     }
@@ -593,7 +624,9 @@ pub(super) async fn handle_connection(
                 if let SessionTransport::Udp { socket, peer_rtcp, .. } = &active.transport {
                     let report = active.rtp.sender_report(rtptime);
                     if let Err(error) = socket.send_to(&report, *peer_rtcp).await {
-                        elog(format!("rtcp send to {peer_rtcp} failed: {error}"));
+                        elog_throttled("rtcp-send", std::time::Duration::from_secs(5), || {
+                            format!("rtcp send to {peer_rtcp} failed: {error}")
+                        });
                     }
                 }
                 next_rtcp = tokio::time::Instant::now() + RTCP_INTERVAL;
@@ -686,10 +719,10 @@ pub(super) fn parse_interleaved(transport: &str) -> Option<(u8, u8)> {
         }
         let mut parts = value.trim().split('-');
         let first: u8 = parts.next()?.trim().parse().ok()?;
-        let second: u8 = parts
-            .next()
-            .and_then(|item| item.trim().parse().ok())
-            .unwrap_or(first.wrapping_add(1));
+        let second: u8 = match parts.next() {
+            Some(item) => item.trim().parse().ok()?,
+            None => first.checked_add(1)?,
+        };
         return Some((first, second));
     }
     None
@@ -704,19 +737,24 @@ pub(super) enum SetupTransport {
     },
 }
 
-/// Parse the client's `Transport` header for SETUP. RTP-over-TCP is preferred
-/// when offered; otherwise a UDP `client_port` pair selects UDP delivery.
+/// Parse the client's `Transport` header for SETUP. The protocol token (the
+/// part before the first `;`) decides TCP vs UDP, so a host name such as
+/// `destination=tcp.example` cannot accidentally select interleaved mode.
 pub(super) fn parse_setup_transport(transport: &str) -> Option<SetupTransport> {
     let lower = transport.to_ascii_lowercase();
-    if lower.contains("tcp") {
+    let protocol = transport.split(';').next().unwrap_or("").trim();
+    if protocol.eq_ignore_ascii_case("RTP/AVP/TCP") || lower.contains("interleaved=") {
         return Some(SetupTransport::Tcp(
             parse_interleaved(transport).map(|channels| channels.0).unwrap_or(0),
         ));
     }
-    parse_client_port(transport).map(|(client_rtp, client_rtcp)| SetupTransport::Udp {
-        client_rtp,
-        client_rtcp,
-    })
+    if protocol.eq_ignore_ascii_case("RTP/AVP") || protocol.eq_ignore_ascii_case("RTP/AVP/UDP") {
+        return parse_client_port(transport).map(|(client_rtp, client_rtcp)| SetupTransport::Udp {
+            client_rtp,
+            client_rtcp,
+        });
+    }
+    None
 }
 
 fn parse_client_port(transport: &str) -> Option<(u16, u16)> {
@@ -729,10 +767,10 @@ fn parse_client_port(transport: &str) -> Option<(u16, u16)> {
         }
         let mut parts = value.trim().split('-');
         let first: u16 = parts.next()?.trim().parse().ok()?;
-        let second: u16 = parts
-            .next()
-            .and_then(|item| item.trim().parse().ok())
-            .unwrap_or(first.wrapping_add(1));
+        let second: u16 = match parts.next() {
+            Some(item) => item.trim().parse().ok()?,
+            None => first.checked_add(1)?,
+        };
         return Some((first, second));
     }
     None
@@ -762,13 +800,11 @@ pub(super) async fn bind_udp_pair(bind_ip: IpAddr) -> std::io::Result<(UdpSocket
 }
 
 fn session_header_matches(active: &ClientSession, request: &Request) -> bool {
-    match request.header("session") {
-        Some(value) => {
-            let requested = value.split(';').next().unwrap_or("").trim();
-            requested.is_empty() || requested == active.session_id
-        }
-        None => true,
-    }
+    let Some(value) = request.header("session") else {
+        return false;
+    };
+    let requested = value.split(';').next().unwrap_or("").trim();
+    !requested.is_empty() && requested == active.session_id
 }
 
 /// Remove H.264/H.265 emulation prevention bytes (`00 00 03` → `00 00`).
