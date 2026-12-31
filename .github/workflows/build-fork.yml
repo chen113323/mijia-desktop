@@ -1,0 +1,145 @@
+name: Build fork (Windows x64)
+
+# Builds the Windows portable bundle on every push to main / PR, so changes can
+# be compiled on GitHub instead of a local machine. The FFmpeg-based media
+# decoder is cross-compiled once on Linux and cached by content hash; the
+# Windows job only rebuilds Rust/frontend code.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'licenses/**'
+      - '.github/workflows/website.yml'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/build-decoder.yml'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-fork-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  decoder:
+    name: Prepare Windows decoder
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Restore cached decoder
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/media-decoder
+          key: decoder-windows-x64-${{ hashFiles('native/media-decoder.json', 'native/build-decoder.sh', 'scripts/build-media-decoder-linux.sh', 'scripts/media-decoder-files.mjs', 'scripts/write-media-decoder-manifest.mjs') }}
+      - name: Install the Windows x64 cross compiler
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          # MinGW and NASM are in Ubuntu's archive. Scope APT to the runner's Ubuntu mirrors.
+          ubuntu_sources=(
+            -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+            -o Dir::Etc::sourceparts=-
+          )
+          sudo apt-get "${ubuntu_sources[@]}" update -q
+          sudo apt-get "${ubuntu_sources[@]}" install -y --no-install-recommends gcc-mingw-w64-x86-64-win32 nasm
+      - name: Build and verify the pinned LGPL decoder
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash scripts/build-media-decoder-linux.sh
+      - name: Upload decoder artifact
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-x64-decoder
+          path: src-tauri/media-decoder/
+          retention-days: 7
+          if-no-files-found: error
+
+  build:
+    name: Build Windows x64 bundle
+    needs: decoder
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.1
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri -> target
+          key: windows-x64-fork
+      - name: Restore decoder cache
+        id: decoder
+        uses: actions/cache/restore@v4
+        with:
+          path: src-tauri/media-decoder
+          key: decoder-windows-x64-${{ hashFiles('native/media-decoder.json', 'native/build-decoder.sh', 'scripts/build-media-decoder-linux.sh', 'scripts/media-decoder-files.mjs', 'scripts/write-media-decoder-manifest.mjs') }}
+      - name: Download decoder artifact
+        if: steps.decoder.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-x64-decoder
+          path: src-tauri/media-decoder/
+      - name: Verify decoder
+        run: node scripts/write-media-decoder-manifest.mjs src-tauri/media-decoder --verify
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Build frontend
+        run: npm run build
+      - name: Build release executable
+        run: cargo build --manifest-path src-tauri/Cargo.toml --locked --release --features desktop,tauri/custom-protocol --bin mijia-desktop
+      - name: Stage portable bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = 'src-tauri/target/release'
+          $stage = 'artifacts/mijia-desktop-windows-x64'
+          if (-not (Test-Path "$release/mijia-desktop.exe")) { throw 'mijia-desktop.exe was not produced' }
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "$release/mijia-desktop.exe" $stage
+          $broker = "$release/mijia-hardware-broker.exe"
+          if (Test-Path $broker) {
+            Copy-Item $broker $stage
+          } elseif (Test-Path 'src-tauri/hardware-sidecar/mijia-hardware-broker-x86_64-pc-windows-msvc.exe') {
+            Copy-Item 'src-tauri/hardware-sidecar/mijia-hardware-broker-x86_64-pc-windows-msvc.exe' "$stage/mijia-hardware-broker.exe"
+          } else {
+            throw 'mijia-hardware-broker.exe was not produced'
+          }
+          foreach ($name in @('media-decoder','licenses','docs')) {
+            if (Test-Path "$release/$name") { Copy-Item "$release/$name" "$stage/$name" -Recurse }
+          }
+          if (-not (Test-Path "$stage/media-decoder/mijia-media-decoder.exe")) {
+            Copy-Item 'src-tauri/media-decoder' "$stage/media-decoder" -Recurse
+          }
+          foreach ($file in @('README.md','LICENSE','CHANGELOG.md')) {
+            if (Test-Path "$release/$file") { Copy-Item "$release/$file" $stage }
+          }
+          Compress-Archive -Path "$stage/*" -DestinationPath 'artifacts/mijia-desktop-windows-x64.zip' -Force
+          Get-ChildItem 'artifacts' | Select-Object Name, Length
+      - name: Upload portable bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mijia-desktop-windows-x64
+          path: |
+            artifacts/mijia-desktop-windows-x64.zip
+            artifacts/mijia-desktop-windows-x64/
+          retention-days: 14
+          if-no-files-found: error
