@@ -1,13 +1,13 @@
 use super::protocol::{
-    did_from_uri, parse_interleaved, parse_setup_transport, sdp, SetupTransport,
+    bind_udp_pair, did_from_uri, parse_interleaved, parse_setup_transport, sdp, SetupTransport,
 };
 use super::rtp::{split_annexb, Codec, CodecParameters, Frame, RtpSender, RTP_PAYLOAD_TYPE};
 use super::ts::demux_ts;
 use super::*;
 use crate::camera::ts::Mux;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream};
 
 
     #[test]
@@ -186,7 +186,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|code| code.parse::<u16>().ok())
-            .expect("status line");
+            .unwrap_or_else(|| panic!("status line: {:?}", text));
         let length = text
             .lines()
             .find_map(|line| {
@@ -392,8 +392,8 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
         let addr = listener.local_addr().unwrap();
         let cancel = CancellationToken::new();
         tokio::spawn(accept_loop(listener, hub.clone(), cancel.clone()));
-        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let client_port = client_udp.local_addr().unwrap().port();
+        let (client_udp, client_rtcp, client_port) =
+            bind_udp_pair(IpAddr::V4(Ipv4Addr::LOCALHOST)).await.unwrap();
         let mut client = TcpStream::connect(addr).await.unwrap();
 
         let setup = format!(
@@ -404,7 +404,24 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
         let (status, head, _) = read_response(&mut client).await;
         assert_eq!(status, 200);
         assert!(head.contains(&format!("client_port={client_port}-{}", client_port + 1)), "{head}");
-        assert!(head.contains("server_port="), "{head}");
+        let server_ports = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Transport:"))
+            .and_then(|value| value.split(';').find_map(|part| part.trim().strip_prefix("server_port=")))
+            .and_then(|value| {
+                let mut parts = value.split('-');
+                let first: u16 = parts.next()?.parse().ok()?;
+                let second: u16 = parts.next()?.parse().ok()?;
+                Some((first, second))
+            })
+            .expect("server_port pair");
+        assert_eq!(server_ports.1, server_ports.0 + 1);
+        let ssrc = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Transport:"))
+            .and_then(|value| value.split(';').find_map(|part| part.trim().strip_prefix("ssrc=")))
+            .and_then(|value| u32::from_str_radix(value.trim(), 16).ok())
+            .expect("ssrc");
         let session = head
             .lines()
             .find_map(|line| line.strip_prefix("Session:"))
@@ -418,6 +435,26 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
         client.write_all(play.as_bytes()).await.unwrap();
         let (status, _, _) = read_response(&mut client).await;
         assert_eq!(status, 200);
+
+        // PLAY sends an immediate RTCP Sender Report to client_rtcp so the
+        // client gets sync info and the NAT mapping is established.
+        let mut report = [0u8; 2048];
+        let (length, _) = tokio::time::timeout(Duration::from_secs(3), client_rtcp.recv_from(&mut report))
+            .await
+            .expect("rtcp sender report timeout")
+            .unwrap();
+        assert_eq!(length, 28);
+        assert_eq!(report[0], 0x80);
+        assert_eq!(report[1], 200);
+        assert_eq!(u16::from_be_bytes([report[2], report[3]]), 6);
+        assert_eq!(u32::from_be_bytes([report[4], report[5], report[6], report[7]]), ssrc);
+
+        // A client Receiver Report to the paired RTCP port is consumed quietly.
+        let rr = [0x80u8, 201, 0, 1, 0, 0, 0, 0];
+        client_rtcp
+            .send_to(&rr, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server_ports.0 + 1))
+            .await
+            .unwrap();
 
         let sps = [0x67u8, 0x42, 0x00, 0x1f, 0xaa];
         let pps = [0x68u8, 0xce, 0x3c, 0x80];
@@ -447,6 +484,29 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
         let (status, _, _) = read_response(&mut client).await;
         assert_eq!(status, 200);
         cancel.cancel();
+    }
+
+    #[test]
+    fn sender_report_has_sr_header_and_counters() {
+        let mut sender = RtpSender::new(0, 0x1122_3344);
+        let frame = Frame {
+            pts: 90000,
+            data: keyframe_annexb(&[0x67, 0x42, 0x00, 0x1f], &[0x68, 0xce], &[0x65, 1, 2, 3, 4]),
+            keyframe: true,
+            codec: Codec::H264,
+        };
+        let mut out = Vec::new();
+        sender.packetize_frame(&frame, None, &mut out);
+        let report = sender.sender_report(90000);
+        assert_eq!(report.len(), 28);
+        assert_eq!(report[0], 0x80);
+        assert_eq!(report[1], 200);
+        assert_eq!(u16::from_be_bytes([report[2], report[3]]), 6);
+        assert_eq!(u32::from_be_bytes([report[4], report[5], report[6], report[7]]), 0x1122_3344);
+        assert!(u32::from_be_bytes([report[8], report[9], report[10], report[11]]) > 2_208_988_800);
+        assert_eq!(u32::from_be_bytes([report[16], report[17], report[18], report[19]]), 90000);
+        assert_eq!(u32::from_be_bytes([report[20], report[21], report[22], report[23]]), 3);
+        assert_eq!(u32::from_be_bytes([report[24], report[25], report[26], report[27]]), 4 + 2 + 5);
     }
 
     #[tokio::test]
@@ -519,12 +579,23 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
         let (status, _, _) = read_response(&mut client).await;
         assert_eq!(status, 200);
         stream.publish(90000, keyframe_annexb(&sps, &pps, &idr), Codec::H264);
-        let mut header = [0u8; 4];
-        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut header))
-            .await
-            .expect("rtp after resume")
-            .unwrap();
-        assert_eq!(header[0], b'$');
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        // Drain the whole keyframe (SPS, PPS, IDR) so the TEARDOWN response is
+        // not preceded by leftover interleaved RTP data.
+        for _ in 0..3 {
+            let mut header = [0u8; 4];
+            tokio::time::timeout_at(deadline, client.read_exact(&mut header))
+                .await
+                .expect("rtp after resume")
+                .unwrap();
+            assert_eq!(header[0], b'$');
+            let length = u16::from_be_bytes([header[2], header[3]]) as usize;
+            let mut packet = vec![0u8; length];
+            tokio::time::timeout_at(deadline, client.read_exact(&mut packet))
+                .await
+                .unwrap()
+                .unwrap();
+        }
 
         let teardown = format!(
             "TEARDOWN rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 6\r\nSession: WRONG\r\n\r\n"

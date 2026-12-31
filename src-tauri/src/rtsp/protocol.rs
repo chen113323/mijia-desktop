@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -21,6 +21,9 @@ use super::{
 };
 use crate::error::Result;
 
+/// UDP mode: send an RTCP Sender Report this often while playing. It provides
+/// A/V sync information and keeps NAT/firewall UDP mappings alive.
+const RTCP_INTERVAL: Duration = Duration::from_secs(5);
 
 struct Request {
     method: String,
@@ -38,8 +41,13 @@ impl Request {
 enum SessionTransport {
     /// RTP over the RTSP TCP connection with `$` interleaved framing.
     Tcp,
-    /// RTP as UDP datagrams to the client's `client_port` (RTCP port is unused).
-    Udp { socket: Arc<UdpSocket>, peer: SocketAddr },
+    /// RTP as UDP datagrams to the client's `client_port`; RTCP Sender Reports
+    /// go to the paired `client_rtcp` port.
+    Udp {
+        socket: Arc<UdpSocket>,
+        peer: SocketAddr,
+        peer_rtcp: SocketAddr,
+    },
 }
 
 struct ClientSession {
@@ -261,6 +269,7 @@ pub(super) async fn handle_connection(
 
     let mut session: Option<ClientSession> = None;
     let mut last_request = Instant::now();
+    let mut next_rtcp = tokio::time::Instant::now() + RTCP_INTERVAL;
     loop {
         let playing = session.as_ref().is_some_and(|s| s.playing);
         let idle = if playing { PLAYING_IDLE } else { SESSION_IDLE };
@@ -277,6 +286,16 @@ pub(super) async fn handle_connection(
                 _ = cancel.cancelled() => break,
                 _ = stream_cancel.cancelled() => break,
                 _ = tokio::time::sleep_until(idle_deadline) => break,
+                _ = tokio::time::sleep_until(next_rtcp) => {
+                    if let SessionTransport::Udp { socket, peer_rtcp, .. } = transport {
+                        let report = rtp.sender_report(stream.last_pts.load(Ordering::Relaxed));
+                        if let Err(error) = socket.send_to(&report, *peer_rtcp).await {
+                            elog(format!("rtcp send to {peer_rtcp} failed: {error}"));
+                        }
+                    }
+                    next_rtcp = tokio::time::Instant::now() + RTCP_INTERVAL;
+                    continue;
+                }
                 incoming = request_rx.recv() => incoming,
                 frame = rx.recv() => {
                     match frame {
@@ -292,7 +311,7 @@ pub(super) async fn handle_connection(
                                     rtp.packetize_frame(frame.as_ref(), params.as_ref(), &mut buffer);
                                     write_with_timeout(&mut writer, &buffer).await?;
                                 }
-                                SessionTransport::Udp { socket, peer } => {
+                                SessionTransport::Udp { socket, peer, .. } => {
                                     let mut packets = Vec::new();
                                     rtp.packetize_frame_packets(
                                         frame.as_ref(),
@@ -456,22 +475,49 @@ pub(super) async fn handle_connection(
                     } => {
                         let bind_ip = local_ip
                             .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-                        let socket = match UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await {
-                            Ok(socket) => Arc::new(socket),
-                            Err(error) => {
-                                elog(format!("udp bind on {bind_ip} failed: {error}"));
-                                respond(&mut writer, 500, "Internal Server Error", cseq, &[], &[])
+                        let (socket, rtcp_socket, server_port) =
+                            match bind_udp_pair(bind_ip).await {
+                                Ok(pair) => pair,
+                                Err(error) => {
+                                    elog(format!("udp bind on {bind_ip} failed: {error}"));
+                                    respond(
+                                        &mut writer,
+                                        500,
+                                        "Internal Server Error",
+                                        cseq,
+                                        &[],
+                                        &[],
+                                    )
                                     .await?;
-                                continue;
+                                    continue;
+                                }
+                            };
+                        let socket = Arc::new(socket);
+                        let rtcp_socket = Arc::new(rtcp_socket);
+                        // Consume client RTCP (Receiver Reports / BYE) so the
+                        // paired port is alive and does not answer with ICMP
+                        // port-unreachable. The task ends with the connection.
+                        let rtcp_cancel = connection_cancel.clone();
+                        tokio::spawn(async move {
+                            let mut buffer = [0u8; 2048];
+                            loop {
+                                tokio::select! {
+                                    _ = rtcp_cancel.cancelled() => break,
+                                    received = rtcp_socket.recv_from(&mut buffer) => {
+                                        if received.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
                             }
-                        };
+                        });
                         let Some(peer_ip) = peer_ip else {
                             respond(&mut writer, 500, "Internal Server Error", cseq, &[], &[])
                                 .await?;
                             continue;
                         };
-                        let server_port = socket.local_addr().map(|addr| addr.port()).unwrap_or(0);
                         let peer = SocketAddr::new(peer_ip, client_rtp);
+                        let peer_rtcp = SocketAddr::new(peer_ip, client_rtcp);
                         let reply = format!(
                             "RTP/AVP;unicast;client_port={}-{};server_port={}-{};ssrc={:08X}",
                             client_rtp,
@@ -482,7 +528,11 @@ pub(super) async fn handle_connection(
                         );
                         (
                             RtpSender::new(0, ssrc),
-                            SessionTransport::Udp { socket, peer },
+                            SessionTransport::Udp {
+                                socket,
+                                peer,
+                                peer_rtcp,
+                            },
                             reply,
                         )
                     }
@@ -537,6 +587,16 @@ pub(super) async fn handle_connection(
                     &[],
                 )
                 .await?;
+                // UDP: send an immediate Sender Report so the client gets sync
+                // info right away and the NAT mapping is established, then keep
+                // sending one every RTCP_INTERVAL while playing.
+                if let SessionTransport::Udp { socket, peer_rtcp, .. } = &active.transport {
+                    let report = active.rtp.sender_report(rtptime);
+                    if let Err(error) = socket.send_to(&report, *peer_rtcp).await {
+                        elog(format!("rtcp send to {peer_rtcp} failed: {error}"));
+                    }
+                }
+                next_rtcp = tokio::time::Instant::now() + RTCP_INTERVAL;
             }
             "PAUSE" => {
                 let Some(active) = session.as_mut() else {
@@ -676,6 +736,29 @@ fn parse_client_port(transport: &str) -> Option<(u16, u16)> {
         return Some((first, second));
     }
     None
+}
+
+/// Bind an even/odd UDP port pair (RTP, RTCP) for one session, retrying when
+/// the OS picks a port whose successor is already in use.
+pub(super) async fn bind_udp_pair(bind_ip: IpAddr) -> std::io::Result<(UdpSocket, UdpSocket, u16)> {
+    let mut last_error = None;
+    for _ in 0..32 {
+        let rtp = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+        let port = rtp.local_addr()?.port();
+        if port == 0 || port == u16::MAX || port % 2 != 0 {
+            continue;
+        }
+        match UdpSocket::bind(SocketAddr::new(bind_ip, port + 1)).await {
+            Ok(rtcp) => return Ok((rtp, rtcp, port)),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no free UDP port pair",
+        )
+    }))
 }
 
 fn session_header_matches(active: &ClientSession, request: &Request) -> bool {

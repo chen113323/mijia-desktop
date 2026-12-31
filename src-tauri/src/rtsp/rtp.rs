@@ -31,6 +31,8 @@ pub(super) struct RtpSender {
     pub(super) channel: u8,
     pub(super) seq: u16,
     ssrc: u32,
+    packets_sent: u32,
+    octets_sent: u32,
 }
 
 impl RtpSender {
@@ -39,6 +41,8 @@ impl RtpSender {
             channel,
             seq: (ssrc >> 16) as u16,
             ssrc,
+            packets_sent: 0,
+            octets_sent: 0,
         }
     }
 
@@ -176,7 +180,31 @@ impl RtpSender {
         packet.extend_from_slice(&timestamp.to_be_bytes());
         packet.extend_from_slice(&self.ssrc.to_be_bytes());
         packet.extend_from_slice(payload);
+        self.packets_sent = self.packets_sent.wrapping_add(1);
+        self.octets_sent = self.octets_sent.wrapping_add(payload.len() as u32);
         out.push(packet);
+    }
+
+    /// Build an RTCP Sender Report (RFC 3550 §6.4.1, 28 bytes, no report
+    /// blocks) for this sender. Used in UDP mode for A/V sync and to keep NAT
+    /// mappings alive between RTP bursts.
+    pub(super) fn sender_report(&self, rtp_timestamp: u32) -> [u8; 28] {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let ntp_seconds = now.as_secs() as u32 + 2_208_988_800;
+        let ntp_fraction = ((u64::from(now.subsec_nanos()) << 32) / 1_000_000_000) as u32;
+        let mut report = [0u8; 28];
+        report[0] = 0x80; // V=2, P=0, RC=0
+        report[1] = 200; // PT = SR
+        report[2..4].copy_from_slice(&6u16.to_be_bytes()); // length: (28/4) - 1
+        report[4..8].copy_from_slice(&self.ssrc.to_be_bytes());
+        report[8..12].copy_from_slice(&ntp_seconds.to_be_bytes());
+        report[12..16].copy_from_slice(&ntp_fraction.to_be_bytes());
+        report[16..20].copy_from_slice(&rtp_timestamp.to_be_bytes());
+        report[20..24].copy_from_slice(&self.packets_sent.to_be_bytes());
+        report[24..28].copy_from_slice(&self.octets_sent.to_be_bytes());
+        report
     }
 }
 
