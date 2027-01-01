@@ -1,5 +1,15 @@
 # 更新日志
 
+## 0.1.13 — 2027-01-01（fork）
+
+依赖安全升级（cargo audit 发现的可直接修复项）：
+
+- `serde_json` 1.0.154 → 1.0.158（RUSTSEC-2026-0649/0650/0659：不可信 JSON 解析栈溢出、RawValue 校验跳过、bool map key 错误信息非 UTF-8）。
+- `url` 2.5.8 → 2.5.9（RUSTSEC-2026-0592：嵌套 blob URL 的 `origin()` 栈溢出）。
+- `cookie` 0.18.2 → 0.18.4（RUSTSEC-2026-0594：fork 后私有 cookie nonce 复用；Windows 不 fork，不受影响）。
+- 其余 audit 项为 Linux 专用传递依赖（zbus/zvariant/zbus_names/glib，Windows 构建不包含）与 unmaintained 提示（chrono 0.4.45 由上游固定、proc-macro-error 为传递依赖），已记录待上游/后续处理。
+- 验证：`cargo test --locked --no-default-features --lib` 929 通过；`cargo check --locked --features desktop --lib` 通过。
+
 ## 0.1.12 — 2027-01-01（fork）
 
 分离重构，功能与行为不变，降低跟随上游更新的合并冲突面：
