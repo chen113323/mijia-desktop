@@ -313,6 +313,9 @@ const invoke=async(command:string,args:any={})=>{
    return structuredClone(route);
   }
   case'application_settings':return structuredClone(storedData);
+  case'rtsp_settings':return structuredClone({settings:{enabled:false,port:8554,bind:'127.0.0.1',quality:'hd'},status:{state:'stopped',port:8554,bind:'127.0.0.1',error:null,streams:[]}});
+  case'rtsp_status':return structuredClone({state:'stopped',port:8554,bind:'127.0.0.1',error:null,streams:[]});
+  case'change_rtsp_settings':return structuredClone({settings:args.value,status:{state:'stopped',port:args.value.port,bind:args.value.bind,error:null,streams:[]}});
   case'rtsp_cameras':return ['fixture-camera-1','fixture-camera-2'];
   case'start_app_update':return{...controller.data!.update,revision:controller.data!.update.revision+1,state:'downloading',downloadedBytes:1048576,totalBytes:2097152,message:'正在下载更新…'};
   case'change_application_settings':if(failSave){failSave=false;throw{message:'模拟保存失败'};}storedData.settings=structuredClone(args.value);if(typeof args.autostart==='boolean')storedData.autostart=args.autostart;return structuredClone(storedData);

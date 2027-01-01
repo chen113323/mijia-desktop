@@ -61,6 +61,9 @@ try {
       async invoke(command, args = {}) {
         checkReleaseCalls.push(command);
         if(command==='rtsp_cameras')return ['fixture-camera-1','fixture-camera-2'];
+        if(command==='rtsp_settings')return {settings:{enabled:false,port:8554,bind:'127.0.0.1',quality:'hd'},status:{state:'stopped',port:8554,bind:'127.0.0.1',error:null,streams:[]}};
+        if(command==='rtsp_status')return {state:'stopped',port:8554,bind:'127.0.0.1',error:null,streams:[]};
+        if(command==='change_rtsp_settings')return {settings:args.value,status:{state:'stopped',port:args.value.port,bind:args.value.bind,error:null,streams:[]}};
         if(command==='home_scene_consumables'){
           if(args.homeId!==snapshot.homeId||args.generation!==snapshot.generation)throw Error('Wrong supply scope');
           return {...args,items:supplies,incomplete:params.has('missing')};

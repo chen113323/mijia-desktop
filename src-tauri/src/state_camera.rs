@@ -566,19 +566,10 @@ impl AppState {
         self.cameras.cancel_opening(None);
         self.cameras.stop_all();
         self.monitors.stop_all();
-        // The built-in RTSP server keeps its own camera sessions; stop them as
-        // well on logout, account switch, home switch and session expiry.
+        // Fork hook: the built-in RTSP server keeps its own camera sessions;
+        // stop them on logout, account switch, home switch and session expiry.
         #[cfg(feature = "desktop")]
-        {
-            use tauri::Manager;
-            if let Some(runtime) = self
-                .desktop_app
-                .get()
-                .and_then(|app| app.try_state::<crate::app_runtime::Runtime>())
-            {
-                runtime.rtsp.drop_streams();
-            }
-        }
+        crate::rtsp::desktop::stop_streams(self.desktop_app.get());
     }
     pub(crate) async fn start_camera(
         &self,

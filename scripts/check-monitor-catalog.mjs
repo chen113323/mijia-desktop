@@ -154,6 +154,8 @@ function monitorFixture(label) {
      }
      case 'session':return {loggedIn:fixture.loggedIn,region:'cn',userId:fixture.loggedIn?'monitor-fixture-user':null};
      case 'application_settings':return structuredClone({scope,autostart:false,mcpStatus:{state:'stopped'},update:status,settings,desktopOptions:desk});
+     case 'rtsp_settings':return {settings:{enabled:false,port:8554,bind:'127.0.0.1',quality:'hd'},status:{state:'stopped',port:8554,bind:'127.0.0.1',error:null,streams:[]}};
+     case 'rtsp_status':return {state:'stopped',port:8554,bind:'127.0.0.1',error:null,streams:[]};
      case 'change_desktop_option':desk[args.option]=args.enabled;return this.invoke('application_settings');
      case 'open_detached_monitor':
       if(args.startupTicket&&search.has('deferred'))await new Promise(resolve=>{fixture.releaseStartup=resolve;});

@@ -1,5 +1,14 @@
 # 更新日志
 
+## 0.1.12 — 2027-01-01（fork）
+
+分离重构，功能与行为不变，降低跟随上游更新的合并冲突面：
+
+- **RTSP 设置独立**：`RtspSettings`/校验/读写从 `AppSettings` 与 `app_settings.rs` 移出，改为独立 `rtsp::settings::RtspStore`（仍存 `rtsp-settings-v1.json`）；`app_settings.rs` 仅保留剥离旧内联 `rtsp` 字段并迁移的兼容钩子。前端改为独立命令 `rtsp_settings` / `rtsp_status` / `change_rtsp_settings`，RTSP 卡片拆为 `src/ui/rtsp-settings-card.ts`。
+- **命令与状态集中**：Tauri 桥接（安装、启动、关闭、登出清理、MCP 端口校验、命令）集中到 `src/rtsp/desktop.rs`；`Runtime` 不再持有 `rtsp` 字段，`app_runtime.rs` 只留启动/关闭/校验钩子。
+- **语义钩子缩小**：`state_camera.rs` 缩为一行 `rtsp::desktop::stop_streams`；`lib.rs` 只留模块声明与命令注册。
+- **测试**：rtsp 单测 23 项（新增设置存储/校验/迁移/端口避让）、app_settings 8 项、shared_live 2 项通过；UI 回归（production-ui 66、monitor-catalog 228、settings-style 244）通过；实机 headless DESCRIBE 200 / H265、探针 4 秒 0 丢包、ffmpeg UDP 5 秒退出码 0。
+
 ## 0.1.11 — 2026-12-31（fork）
 
 Fork 版本（chen113323/mijia-desktop），在上游 0.1.10 基础上增加内置 RTSP 服务并修复审计问题。

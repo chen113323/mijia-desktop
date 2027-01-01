@@ -16,6 +16,7 @@ import {showToast} from './toast';
 import {updateCheckMessage} from '../update-feedback';
 import {AssistantAuthorizationController} from '../assistant-authorization';
 import {assistantAuthorization} from './assistant-authorization';
+import {RtspSettingsController} from './rtsp-settings-card';
 
 const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
 const STAR_DISMISSAL_KEY = 'mijia.about.star-dismissed.';
@@ -24,13 +25,10 @@ export class ApplicationSettingsController{
  data?:ApplicationSettingsView;private queue=Promise.resolve();private version=0;private pending=0;private error='';
   constructor(private changed:()=>void,private feedback?:()=>void){}
  private readonly assistant=new AssistantAuthorizationController(api,()=>this.changed(),message=>showToast(document.body,message,false));
+ private readonly rtsp=new RtspSettingsController(()=>this.changed());
  private updateBusy=false;private updateError='';private aboutNotesOpen=false;
  private disposed=false;
  private automaticCheck?:ReturnType<typeof setInterval>;
- private rtspRefresh?:ReturnType<typeof setInterval>;
- private rtspCameras?:string[];
- private rtspCamerasError?:string;
- private rtspDiscovering=false;
  private notifiedVersion?:string;
  private installFailureRevision=-1;
  private reportInstallFailure(status:AppUpdateStatus){
@@ -46,27 +44,7 @@ export class ApplicationSettingsController{
   ++this.version;
   clearInterval(this.automaticCheck);
   this.automaticCheck=undefined;
-  clearInterval(this.rtspRefresh);
-  this.rtspRefresh=undefined;
- }
- private syncRtspRefresh():void{
-  const active=!this.disposed&&this.data?.settings.rtsp?.enabled===true;
-  if(!active){clearInterval(this.rtspRefresh);this.rtspRefresh=undefined;return;}
-  if(this.rtspRefresh!==undefined)return;
-  this.rtspRefresh=setInterval(()=>{
-   if(this.disposed||!this.data?.settings.rtsp?.enabled||this.pending>0)return;
-   if(document.visibilityState==='hidden')return;
-   const focused=document.activeElement;
-   if(focused&&/^(INPUT|SELECT|TEXTAREA)$/.test(focused.tagName))return;
-   void this.load(true);
-  },4000);
- }
- private async discoverRtspCameras():Promise<void>{
-  if(this.rtspDiscovering)return;
-  this.rtspDiscovering=true;this.rtspCamerasError=undefined;this.changed();
-  try{this.rtspCameras=await api.rtspCameras();}
-  catch(error){this.rtspCamerasError=(error as {message?:string})?.message??'查询摄像头失败';}
-  finally{this.rtspDiscovering=false;this.changed();}
+  this.rtsp.dispose();
  }
  private syncAutomaticCheck():void{
   if(this.disposed||!this.data?.desktopOptions.autoCheckUpdates||!this.data.update.supported){
@@ -209,10 +187,9 @@ export class ApplicationSettingsController{
    if(this.data&&this.data.update.revision>data.update.revision)data.update=this.data.update;
    if(data.scope!==this.data?.scope){this.assistant.setAccount(data.scope);++this.version;}
    else if(this.data&&this.pending&&!force){data.settings=this.data.settings;data.desktopOptions=this.data.desktopOptions;data.autostart=this.data.autostart;}
-   if(!data.settings.rtsp)data.settings.rtsp={enabled:false,port:8554,bind:'127.0.0.1',quality:'hd'};
    this.data=data;this.error='';this.reportInstallFailure(data.update);
    if(!this.pending||force)this.syncAutomaticCheck();
-   this.syncRtspRefresh();
+   void this.rtsp.load();
   }catch{if(!current())return;this.error='设置不可用';}
   if(!this.disposed&&before!==JSON.stringify([this.data,this.error]))this.changed();
  }
@@ -225,7 +202,7 @@ export class ApplicationSettingsController{
  private queueSave(change:(data:ApplicationSettingsView)=>void,save:(next:ApplicationSettingsView)=>Promise<ApplicationSettingsView>):void{
   if(!this.data)return;const next=structuredClone(this.data);change(next);this.data=next;const version=++this.version;++this.pending;this.changed();
   if(!next.desktopOptions.autoCheckUpdates)this.syncAutomaticCheck();
-  this.queue=this.queue.catch(()=>{}).then(async()=>{try{const result=await save(next);if(this.version===version){if(this.data&&this.data.update.revision>result.update.revision)result.update=this.data.update;this.data=result;this.error='';this.syncAutomaticCheck();this.syncRtspRefresh();}}catch{if(this.version===version){await this.load(true);this.error='设置未保存';}}finally{--this.pending;}if(!this.disposed)this.changed();});
+  this.queue=this.queue.catch(()=>{}).then(async()=>{try{const result=await save(next);if(this.version===version){if(this.data&&this.data.update.revision>result.update.revision)result.update=this.data.update;this.data=result;this.error='';this.syncAutomaticCheck();}}catch{if(this.version===version){await this.load(true);this.error='设置未保存';}}finally{--this.pending;}if(!this.disposed)this.changed();});
  }
  private row(label:string,control:HTMLElement,description=''):HTMLElement{return element('div','settings-row',settingsCopy(label,description),control);}
  private toggle(key:string,label:string,value:boolean,change:(value:boolean)=>void,description=''):HTMLElement{
@@ -256,58 +233,7 @@ export class ApplicationSettingsController{
   startup.append(home);
   background.append(this.toggle('app-close-tray','关闭后在后台运行',settings.closeToTray,value=>this.save(d=>{d.settings.closeToTray=value;}),'关闭窗口后保留托盘图标与后台服务'),
    this.toggle('app-awake','全屏监控时保持唤醒',settings.keepAwake,value=>this.save(d=>{d.settings.keepAwake=value;}),'防止电脑在监控过程中自动休眠'));
-  const rtspCard=element('div','settings-card');
-  const rtsp=settings.rtsp??{enabled:false,port:8554,bind:'127.0.0.1' as const,quality:'hd' as const};
-  const rtspStatus=data.rtspStatus??{state:'stopped' as const,port:rtsp.port,bind:rtsp.bind,error:null,streams:[]};
-  const rtspBadgeState=rtspStatus.state==='starting'?'stopped':rtspStatus.state;
-  const rtspBadge=statusBadge(rtspStatus.state==='running'?'运行中':rtspStatus.state==='starting'?'启动中':rtspStatus.state==='error'?'未启动':'已关闭','settings-mcp-status',rtspBadgeState,true);
-  const rtspService=this.toggle('rtsp-enabled','RTSP 串流',rtsp.enabled,value=>this.save(d=>{d.settings.rtsp.enabled=value;}),'把已登录账号下的摄像头画面以 RTSP 流提供给 NVR、播放器或智能家居。');
-  rtspService.classList.add('settings-mcp-service');rtspService.insertBefore(rtspBadge,rtspService.lastElementChild);
-  const rtspPort=this.number('rtsp-port','RTSP 端口',rtsp.port,value=>this.save(d=>{d.settings.rtsp.port=value;}));
-  const rtspBind=this.choice('rtsp-bind','访问范围',rtsp.bind,[{value:'127.0.0.1',label:'仅本机'},{value:'0.0.0.0',label:'局域网'}],value=>this.save(d=>{d.settings.rtsp.bind=value as '127.0.0.1'|'0.0.0.0';}),'局域网访问需在 Windows 防火墙放行该端口。');
-  const rtspQuality=this.choice('rtsp-quality','画质',rtsp.quality,[{value:'auto',label:'自动'},{value:'sd',label:'标清'},{value:'hd',label:'高清'}],value=>this.save(d=>{d.settings.rtsp.quality=value as 'auto'|'sd'|'hd';}));
-  const rtspHost=rtsp.bind==='0.0.0.0'?(rtspStatus.host&&rtspStatus.host!=='0.0.0.0'?rtspStatus.host:'<本机IP>'):'127.0.0.1';
-  const rtspEndpoint=element('div','settings-mcp-endpoint');
-  rtspEndpoint.append(element('span','settings-mcp-address-label','拉流地址'),element('div','settings-mcp-address-value',element('code','settings-mcp-url',`rtsp://${rtspHost}:${rtsp.port}/<摄像头DID>`)));
-  rtspCard.append(rtspService,rtspEndpoint,rtspPort,rtspBind,rtspQuality);
-  if(rtspStatus.error)rtspCard.append(element('p','settings-caption',rtspStatus.error));
-  else if(rtspStatus.state==='running'){
-   const streaming=rtspStatus.streams.filter(s=>s.state==='streaming').length;
-   rtspCard.append(element('p','settings-caption',rtspStatus.streams.length?`正在串流 ${streaming} / ${rtspStatus.streams.length} 路摄像头（空闲 60 秒自动停流）`:'按需拉流：暂无客户端连接，拉流后自动启动，空闲 60 秒自动停流'));
-   if(rtspStatus.streams.length){
-    const list=element('div','settings-mcp-endpoint');
-    list.append(element('span','settings-mcp-address-label','摄像头拉流地址（每台摄像头按 DID 独立成流）'));
-    for(const stream of rtspStatus.streams){
-     const url=`rtsp://${rtspHost}:${rtsp.port}/${stream.did}`;
-     const row=element('div','settings-mcp-address-value');
-     row.append(element('code','settings-mcp-url',url),element('span','settings-caption',stream.state==='streaming'?`${stream.clients} 个客户端`:(stream.error??stream.state)));
-     const copy=button('复制','settings-action settings-mcp-button',()=>{void navigator.clipboard.writeText(url).then(()=>showToast(document.body,`已复制 ${stream.did} 的拉流地址`,true),()=>showToast(document.body,'复制失败',false));});
-     row.append(copy);
-     list.append(row);
-    }
-    rtspCard.append(list);
-   }
-  }
-  const discover=button(this.rtspDiscovering?'查询中…':'发现摄像头','settings-action settings-mcp-button',()=>{void this.discoverRtspCameras();});
-  discover.dataset.focusKey='rtsp-discover';discover.disabled=this.rtspDiscovering;
-  const discoverRow=element('div','settings-mcp-endpoint');
-  discoverRow.append(element('span','settings-mcp-address-label','摄像头地址'),discover);
-  if(this.rtspCamerasError)discoverRow.append(element('span','settings-caption',this.rtspCamerasError));
-  rtspCard.append(discoverRow);
-  if(this.rtspCameras?.length){
-   const found=element('div','settings-mcp-endpoint');
-   found.append(element('span','settings-mcp-address-label','已发现摄像头（每台按 DID 独立成流）'));
-   for(const did of this.rtspCameras){
-    const url=`rtsp://${rtspHost}:${rtsp.port}/${did}`;
-    const row=element('div','settings-mcp-address-value');
-    row.append(element('code','settings-mcp-url',url));
-    const copy=button('复制','settings-action settings-mcp-button',()=>{void navigator.clipboard.writeText(url).then(()=>showToast(document.body,`已复制 ${did} 的拉流地址`,true),()=>showToast(document.body,'复制失败',false));});
-    row.append(copy);
-    found.append(row);
-   }
-   rtspCard.append(found);
-  }
-  application.append(settingsGroup('启动',startup),settingsGroup('后台与电源',background),settingsGroup('RTSP 串流',rtspCard));
+  application.append(settingsGroup('启动',startup),settingsGroup('后台与电源',background),settingsGroup('RTSP 串流',this.rtsp.card()));
    if(this.error)application.append(element('p','settings-caption',this.error));return application;
   }
   const mcp=element('div','settings-mcp-layout'),connection=element('section','settings-card settings-mcp-connection');

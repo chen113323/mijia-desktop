@@ -6,18 +6,13 @@ export function selectMcpHome(settings:ApplicationSettings['mcp'],scope:string,h
 }
 export type StartupMonitorTarget=HomeTarget|{scope:string;allHomes:true};
 export interface DesktopOptions{autoCheckUpdates:boolean;monitorSeparateWindow:boolean;monitorSplitLenses?:boolean;silentAutostart?:boolean}
-export interface RtspSettings{enabled:boolean;port:number;bind:'127.0.0.1'|'0.0.0.0';quality:'auto'|'sd'|'hd'}
-export interface RtspStreamStatus{did:string;url?:string;state:string;clients:number;error:string|null}
-export interface RtspStatus{state:'running'|'stopped'|'starting'|'error';port:number;bind:string;host?:string;error?:string|null;streams:RtspStreamStatus[]}
 export interface ApplicationSettings{
  version:1;startupMonitor:boolean;startupHome:StartupMonitorTarget|null;closeToTray:boolean;keepAwake:boolean;
  mcp:{enabled:boolean;localPort:number;excludedHomes:HomeTarget[]};
- rtsp:RtspSettings;
 }
 export interface ApplicationSettingsView{
  settings:ApplicationSettings;desktopOptions:DesktopOptions;autostart:boolean;scope:string|null;
   mcpStatus:{state:'running'|'stopped'|'error';localUrl?:string;error?:{message:string}};
-  rtspStatus?:RtspStatus;
   update:AppUpdateStatus;
 }
 export interface AppUpdateStatus{

@@ -33,7 +33,6 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::app_settings::{RtspSettings, Store};
 use crate::auth;
 use crate::camera;
 use crate::camera::power;
@@ -44,13 +43,18 @@ use crate::spec::SpecRepository;
 
 mod protocol;
 mod rtp;
+pub mod settings;
 mod ts;
+
+#[cfg(feature = "desktop")]
+pub mod desktop;
 
 #[cfg(test)]
 mod tests;
 
 use protocol::handle_connection;
 use rtp::{split_annexb, Codec, CodecParameters, Frame};
+use settings::{RtspSettings, RtspStore};
 use ts::Demux;
 
 const DESCRIBE_WAIT: Duration = Duration::from_secs(15);
@@ -182,7 +186,7 @@ fn io_error(context: &str, error: impl std::fmt::Display) -> AppError {
 
 
 pub struct Manager {
-    settings: Arc<Store>,
+    settings: Arc<RtspStore>,
     connections: Arc<camera::Connections>,
     state: Mutex<Option<Running>>,
     last_error: Mutex<Option<String>>,
@@ -200,14 +204,14 @@ struct Running {
 }
 
 impl Manager {
-    pub fn new(settings: Arc<Store>) -> Self {
+    pub fn new(settings: Arc<RtspStore>) -> Self {
         Self::with_connections(settings, Arc::new(camera::Connections::default()))
     }
 
     /// Share the desktop app's camera connection registry so RTSP and the
     /// preview windows coordinate instead of opening competing sessions.
     pub(crate) fn with_connections(
-        settings: Arc<Store>,
+        settings: Arc<RtspStore>,
         connections: Arc<camera::Connections>,
     ) -> Self {
         Self {
@@ -219,8 +223,20 @@ impl Manager {
         }
     }
 
+    pub fn settings_snapshot(&self) -> RtspSettings {
+        self.settings.get()
+    }
+
+    pub fn save_settings(&self, value: RtspSettings) -> Result<()> {
+        self.settings.save(value)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.settings.get().port
+    }
+
     pub fn status(&self) -> serde_json::Value {
-        let settings = self.settings.get().rtsp;
+        let settings = self.settings.get();
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let error = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(run) = guard.as_ref() {
@@ -260,7 +276,7 @@ impl Manager {
     /// camera streams are restarted instead of rebinding the port.
     pub async fn apply(&self) {
         let _operation = self.operation.lock().await;
-        let settings = self.settings.get().rtsp;
+        let settings = self.settings.get();
         if !settings.enabled {
             self.stop_locked().await;
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -317,10 +333,8 @@ impl Manager {
                 // old configuration is actually serving.
                 if rolled_back {
                     if let Some(old) = previous.as_ref() {
-                        let mut value = self.settings.get();
-                        if value.rtsp != *old {
-                            value.rtsp = old.clone();
-                            if let Err(error) = self.settings.save(value) {
+                        if self.settings.get() != *old {
+                            if let Err(error) = self.settings.save(old.clone()) {
                                 elog(format!(
                                     "failed to persist rolled-back rtsp settings: {}",
                                     error.message

@@ -59,6 +59,8 @@ function installFixture() {
         case 'home_card_presentations': return { ...snapshot, presentations: [] };
         case 'account_profile': return { displayName: '离线账号', avatarUrl: null };
         case 'application_settings': return { ...settings, scope: loggedIn ? account : null };
+        case 'rtsp_settings': return { settings: { enabled: false, port: 8554, bind: '127.0.0.1', quality: 'hd' }, status: { state: 'stopped', port: 8554, bind: '127.0.0.1', error: null, streams: [] } };
+        case 'rtsp_status': return { state: 'stopped', port: 8554, bind: '127.0.0.1', error: null, streams: [] };
         case 'desktop_bootstrap': return { reveal: true, startupMonitorTicket: params.has('startup') ? 'fixture-ticket' : null };
         case 'open_detached_monitor': await new Promise(resolve => window.finishMonitor = resolve); return false;
         case 'desktop_resource_snapshot': return { version: 1, revision: 1, visible: true };

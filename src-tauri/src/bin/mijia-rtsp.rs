@@ -8,7 +8,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mijia_desktop::app_settings::Store;
+use mijia_desktop::rtsp::settings::RtspStore;
 use mijia_desktop::rtsp::{self, Manager};
 
 fn fail(message: impl AsRef<str>, code: i32) -> ! {
@@ -84,7 +84,7 @@ fn main() {
         if let Err(error) = std::fs::write(&rtsp_path, content) {
             fail(format!("write temp settings: {error}"), 1);
         }
-        let store = match Store::open(dir.join("app-settings-v1.json")) {
+        let store = match RtspStore::open(rtsp_path) {
             Ok(store) => Arc::new(store),
             Err(error) => fail(format!("settings: {}", error.message), 1),
         };
