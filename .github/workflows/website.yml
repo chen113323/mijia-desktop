@@ -1,27 +1,9 @@
 name: Website
 
+# Disabled on the fork: GitHub Pages is not enabled here, so the upstream
+# publish workflow would fail on every push. Run manually only if Pages is
+# configured for this repository.
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
-    paths:
-      - 'website/**'
-      - 'CHANGELOG.md'
-      - '.github/workflows/website.yml'
-      - 'scripts/export-showcase.mjs'
-      - 'src/**'
-      - 'licenses/**'
-      - 'docs/THIRD_PARTY_NOTICES.md'
-      - 'LICENSE'
-      - '.node-version'
-  release:
-    types: [published, edited, unpublished, deleted]
-  workflow_run:
-    workflows: [Release]
-    types: [completed]
-  schedule:
-    - cron: '17 3 * * *'
   workflow_dispatch:
 
 permissions:

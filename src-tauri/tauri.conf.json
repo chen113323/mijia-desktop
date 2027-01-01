@@ -100,7 +100,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdBQkI1RUJDMDAwQkFFQjUKUldTMXJnc0F2RjY3ZXRGSEpDMVV4dVlRRDRmNlhvR0w5SUdlOWhVWTJqT2I3cDdCN0NlcDBCV08K",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUyMEIwNDA5NkM3RTNGNTEKUldSUlAzNXNDUVFMVXJsVHhXOTVUNU9zWUVFSEl4ZVF0dG1YWDdZT0R2Z1NzVGxVYzRCN0FYb3QK",
       "endpoints": [
         "https://github.com/chen113323/mijia-desktop/releases/latest/download/latest.json"
       ],
