@@ -47,6 +47,7 @@ jobs:
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: src-tauri
         continue-on-error: true
       - name: npm production dependency audit
         run: npm audit --omit=dev --audit-level=high
