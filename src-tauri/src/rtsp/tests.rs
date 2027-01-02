@@ -1,7 +1,11 @@
 use super::protocol::{
-    bind_udp_pair, did_from_uri, parse_interleaved, parse_setup_transport, sdp, SetupTransport,
+    base_uri, bind_udp_pair, did_from_uri, parse_interleaved, parse_setup_transport, sdp,
+    track_id_from_uri, SetupTransport,
 };
-use super::rtp::{split_annexb, Codec, CodecParameters, Frame, RtpSender, RTP_PAYLOAD_TYPE};
+use super::rtp::{
+    split_annexb, AudioCodec, AudioParams, Codec, CodecParameters, Frame, RtpSender,
+    OPUS_PAYLOAD_TYPE, PCMA_PAYLOAD_TYPE, PCMU_PAYLOAD_TYPE, RTP_PAYLOAD_TYPE,
+};
 use super::ts::{demux_ts, Demux};
 use super::*;
 use crate::camera::ts::Mux;
@@ -119,7 +123,12 @@ use tokio::net::{TcpListener, TcpStream};
             sps,
             pps: vec![0x44, 0x01],
         };
-        let text = sdp("123456", &params, Some(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 0, 2))));
+        let text = sdp(
+            "123456",
+            &params,
+            None,
+            Some(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 0, 2))),
+        );
         assert!(text.contains("a=rtpmap:96 H265/90000"));
         assert!(text.contains("sprop-vps="));
         assert!(text.contains("sprop-sps="));
@@ -133,7 +142,7 @@ use tokio::net::{TcpListener, TcpStream};
             sps: vec![0x42, 0x01],
             pps: vec![0x44, 0x01],
         };
-        let text = sdp("123456", &short, None);
+        let text = sdp("123456", &short, None, None);
         assert!(!text.contains("profile-id="));
         assert!(text.contains("c=IN IP4 0.0.0.0"));
         // Real camera SPS contains emulation prevention bytes before level_idc.
@@ -147,7 +156,7 @@ use tokio::net::{TcpListener, TcpStream};
             sps: escaped.to_vec(),
             pps: vec![0x44, 0x01],
         };
-        let text = sdp("123456", &params, None);
+        let text = sdp("123456", &params, None, None);
         assert!(text.contains("profile-id=1;tier-flag=0;level-id=150"), "{text}");
     }
 
@@ -743,5 +752,287 @@ use tokio::net::{TcpListener, TcpStream};
             .unwrap();
         let (status, _, _) = read_response(&mut client).await;
         assert_eq!(status, 454);
+        cancel.cancel();
+    }
+
+    #[test]
+    fn audio_sdp_advertises_passthrough_codecs_on_track_one() {
+        let video = CodecParameters {
+            codec: Codec::H264,
+            vps: None,
+            sps: vec![0x67, 0x42, 0x00, 0x1f, 0xaa],
+            pps: vec![0x68, 0xce, 0x3c, 0x80],
+        };
+        let opus = AudioParams {
+            codec: AudioCodec::Opus,
+            sample_rate: 16_000,
+        };
+        let text = sdp("123456", &video, Some(&opus), None);
+        assert!(text.contains("m=video 0 RTP/AVP 96"));
+        assert!(text.contains("m=audio 0 RTP/AVP 97"));
+        assert!(text.contains("a=rtpmap:97 opus/48000/2"));
+        assert!(text.contains("minptime=10;useinbandfec=1"));
+        assert!(text.contains("a=control:trackID=1"));
+
+        let pcma = AudioParams {
+            codec: AudioCodec::Pcma,
+            sample_rate: 8_000,
+        };
+        let text = sdp("123456", &video, Some(&pcma), None);
+        assert!(text.contains("m=audio 0 RTP/AVP 8"));
+        assert!(text.contains("a=rtpmap:8 PCMA/8000"));
+
+        let pcmu = AudioParams {
+            codec: AudioCodec::Pcmu,
+            sample_rate: 8_000,
+        };
+        let text = sdp("123456", &video, Some(&pcmu), None);
+        assert!(text.contains("m=audio 0 RTP/AVP 0"));
+        assert!(text.contains("a=rtpmap:0 PCMU/8000"));
+
+        let pcm = AudioParams {
+            codec: AudioCodec::Pcm,
+            sample_rate: 16_000,
+        };
+        let text = sdp("123456", &video, Some(&pcm), None);
+        assert!(text.contains("m=audio 0 RTP/AVP 98"));
+        assert!(text.contains("a=rtpmap:98 L16/16000/1"));
+
+        // Without audio the SDP stays video-only.
+        let text = sdp("123456", &video, None, None);
+        assert!(!text.contains("m=audio"));
+    }
+
+    #[test]
+    fn uri_track_helpers_and_audio_payload_types() {
+        assert_eq!(track_id_from_uri("rtsp://127.0.0.1/123456/trackID=0"), Some(0));
+        assert_eq!(track_id_from_uri("rtsp://127.0.0.1/123456/trackID=1"), Some(1));
+        assert_eq!(track_id_from_uri("rtsp://127.0.0.1/123456"), None);
+        assert_eq!(base_uri("rtsp://127.0.0.1/123456/trackID=1"), "rtsp://127.0.0.1/123456");
+        assert_eq!(base_uri("rtsp://127.0.0.1/123456/"), "rtsp://127.0.0.1/123456");
+        assert_eq!(AudioCodec::Opus.payload_type(), OPUS_PAYLOAD_TYPE);
+        assert_eq!(AudioCodec::Pcma.payload_type(), PCMA_PAYLOAD_TYPE);
+        assert_eq!(AudioCodec::Pcmu.payload_type(), PCMU_PAYLOAD_TYPE);
+        assert_eq!(AudioCodec::Opus.rtp_clock(16_000), 48_000);
+        assert_eq!(AudioCodec::Pcma.rtp_clock(8_000), 8_000);
+        assert_eq!(AudioCodec::Pcm.rtp_clock(16_000), 16_000);
+        // Opus TOC: config 9 = SILK WB 20 ms, code 0 = one frame -> 960 ticks.
+        assert_eq!(AudioCodec::Opus.frame_samples(&[0x48, 0, 0]), Some(960));
+        // config 12 = hybrid SWB 10 ms -> 480 ticks.
+        assert_eq!(AudioCodec::Opus.frame_samples(&[0x60, 0, 0]), Some(480));
+        // config 16 = CELT NB 2.5 ms -> 120 ticks.
+        assert_eq!(AudioCodec::Opus.frame_samples(&[0x80, 0, 0]), Some(120));
+        // code 3: frame count in the second byte (3 frames x 20 ms = 60 ms).
+        assert_eq!(AudioCodec::Opus.frame_samples(&[0x4b, 0x03, 0]), Some(2_880));
+        assert_eq!(AudioCodec::Opus.frame_samples(&[]), None);
+        // G.711: one byte per sample; L16: two bytes per sample.
+        assert_eq!(AudioCodec::Pcma.frame_samples(&[0u8; 160]), Some(160));
+        assert_eq!(AudioCodec::Pcm.frame_samples(&[0u8; 320]), Some(160));
+    }
+
+    #[tokio::test]
+    async fn audio_passthrough_keeps_payload_and_clocks_rtp_timestamp() {
+        // Opus: 48 kHz RTP clock, payload forwarded byte-for-byte.
+        let stream = Stream::new("123456", "hd");
+        let mut rx = stream.audio_tx.subscribe();
+        let opus_payload = vec![0xf8, 0xff, 0xfe];
+        stream.publish_audio(AudioCodec::Opus, 16_000, 1_000, opus_payload.clone());
+        stream.publish_audio(AudioCodec::Opus, 16_000, 1_020, opus_payload.clone());
+        let first = rx.recv().await.unwrap();
+        let second = rx.recv().await.unwrap();
+        assert_eq!(first.pts, 0);
+        assert_eq!(second.pts, 960);
+        assert_eq!(first.data, opus_payload);
+        assert_eq!(stream.current_audio_params().unwrap().codec, AudioCodec::Opus);
+
+        let mut sender = RtpSender::new_audio(2, 0x1122_3344, OPUS_PAYLOAD_TYPE);
+        let mut packets = Vec::new();
+        sender.packetize_audio_packets(second.as_ref(), &mut packets);
+        assert_eq!(packets.len(), 1);
+        let packet = &packets[0];
+        assert_eq!(packet[0], 0x80);
+        assert_eq!(packet[1], 0x80 | OPUS_PAYLOAD_TYPE);
+        assert_eq!(u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]), 960);
+        assert_eq!(&packet[12..], opus_payload.as_slice());
+
+        // G.711: 8 kHz clock, static payload type 8, 20 ms = 160 samples.
+        let stream = Stream::new("274596", "hd");
+        let mut rx = stream.audio_tx.subscribe();
+        let pcma_payload = vec![0x55u8; 160];
+        stream.publish_audio(AudioCodec::Pcma, 8_000, 2_000, pcma_payload.clone());
+        stream.publish_audio(AudioCodec::Pcma, 8_000, 2_020, pcma_payload.clone());
+        let first = rx.recv().await.unwrap();
+        let second = rx.recv().await.unwrap();
+        assert_eq!(first.pts, 0);
+        assert_eq!(second.pts, 160);
+        let mut sender = RtpSender::new_audio(2, 0x5566_7788, PCMA_PAYLOAD_TYPE);
+        let mut out = Vec::new();
+        sender.packetize_audio(second.as_ref(), &mut out);
+        assert_eq!(out[0], b'$');
+        assert_eq!(out[1], 2);
+        let length = u16::from_be_bytes([out[2], out[3]]) as usize;
+        assert_eq!(length, 12 + 160);
+        assert_eq!(out[5], 0x80 | PCMA_PAYLOAD_TYPE);
+        assert_eq!(&out[16..], pcma_payload.as_slice());
+    }
+
+    async fn read_interleaved_packet(client: &mut TcpStream, deadline: tokio::time::Instant) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 4];
+        tokio::time::timeout_at(deadline, client.read_exact(&mut header))
+            .await
+            .expect("interleaved timeout")
+            .unwrap();
+        assert_eq!(header[0], b'$');
+        let length = u16::from_be_bytes([header[2], header[3]]) as usize;
+        let mut packet = vec![0u8; length];
+        tokio::time::timeout_at(deadline, client.read_exact(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        (header[1], packet)
+    }
+
+    #[tokio::test]
+    async fn rtsp_session_serves_video_and_audio_tracks_over_tcp() {
+        let hub = Arc::new(Hub::new("hd".to_string(), Arc::new(camera::Connections::default())));
+        let stream = Arc::new(Stream::new("123456", "hd"));
+        hub.streams
+            .lock()
+            .unwrap()
+            .insert("123456".to_string(), stream.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        tokio::spawn(accept_loop(listener, hub.clone(), cancel.clone()));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+
+        let sps = [0x67u8, 0x42, 0x00, 0x1f, 0xaa];
+        let pps = [0x68u8, 0xce, 0x3c, 0x80];
+        let idr = [0x65u8, 1, 2, 3, 4];
+        stream.publish(90000, keyframe_annexb(&sps, &pps, &idr), Codec::H264);
+        stream.audio_requested.store(true, Ordering::Release);
+        let opus_payload = vec![0xf8, 0xff, 0xfe, 0x01];
+        stream.publish_audio(AudioCodec::Opus, 16_000, 1_000, opus_payload.clone());
+
+        client
+            .write_all(b"DESCRIBE rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n")
+            .await
+            .unwrap();
+        let (status, _, body) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("m=video 0 RTP/AVP 96"), "{text}");
+        assert!(text.contains("m=audio 0 RTP/AVP 97"), "{text}");
+        assert!(text.contains("a=rtpmap:97 opus/48000/2"), "{text}");
+        assert!(text.contains("a=control:trackID=1"), "{text}");
+
+        client
+            .write_all(b"SETUP rtsp://127.0.0.1/123456/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
+            .await
+            .unwrap();
+        let (status, head, _) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+        let session = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Session:"))
+            .and_then(|value| value.split(';').next())
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let setup_audio = format!(
+            "SETUP rtsp://127.0.0.1/123456/trackID=1 RTSP/1.0\r\nCSeq: 3\r\nSession: {session}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n"
+        );
+        client.write_all(setup_audio.as_bytes()).await.unwrap();
+        let (status, head, _) = read_response(&mut client).await;
+        assert_eq!(status, 200, "{head}");
+        assert!(head.contains("interleaved=2-3"), "{head}");
+        assert!(head.contains(&format!("Session: {session}")), "{head}");
+        assert_eq!(stream.connections.load(Ordering::Acquire), 2);
+
+        // A duplicate SETUP for the same track is still rejected.
+        client
+            .write_all(b"SETUP rtsp://127.0.0.1/123456/trackID=1 RTSP/1.0\r\nCSeq: 4\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n")
+            .await
+            .unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 455);
+
+        let play = format!(
+            "PLAY rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 5\r\nSession: {session}\r\n\r\n"
+        );
+        client.write_all(play.as_bytes()).await.unwrap();
+        let (status, head, _) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+        let info = head
+            .lines()
+            .find_map(|line| line.strip_prefix("RTP-Info:"))
+            .expect("RTP-Info");
+        assert!(info.contains("trackID=0"), "{info}");
+        assert!(info.contains("trackID=1"), "{info}");
+
+        stream.publish(90000, keyframe_annexb(&sps, &pps, &idr), Codec::H264);
+        stream.publish_audio(AudioCodec::Opus, 16_000, 1_020, opus_payload.clone());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut video_packets = 0usize;
+        let mut audio_packet: Option<Vec<u8>> = None;
+        let mut audio_channel = 0u8;
+        while video_packets < 3 || audio_packet.is_none() {
+            let (channel, packet) = read_interleaved_packet(&mut client, deadline).await;
+            assert_eq!(packet[0], 0x80);
+            if channel == 0 {
+                assert_eq!(packet[1] & 0x7f, RTP_PAYLOAD_TYPE);
+                video_packets += 1;
+            } else {
+                audio_channel = channel;
+                audio_packet = Some(packet);
+            }
+        }
+        assert_eq!(audio_channel, 2);
+        let audio = audio_packet.unwrap();
+        assert_eq!(audio[1], 0x80 | OPUS_PAYLOAD_TYPE);
+        assert_eq!(u32::from_be_bytes([audio[4], audio[5], audio[6], audio[7]]), 960);
+        assert_eq!(&audio[12..], opus_payload.as_slice());
+
+        let teardown = format!(
+            "TEARDOWN rtsp://127.0.0.1/123456 RTSP/1.0\r\nCSeq: 6\r\nSession: {session}\r\n\r\n"
+        );
+        client.write_all(teardown.as_bytes()).await.unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 200);
+        for _ in 0..50 {
+            if stream.subscribers.load(Ordering::Acquire) == 0
+                && stream.connections.load(Ordering::Acquire) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(stream.subscribers.load(Ordering::Acquire), 0);
+        assert_eq!(stream.connections.load(Ordering::Acquire), 0);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn audio_setup_without_camera_audio_is_rejected() {
+        let hub = Arc::new(Hub::new("hd".to_string(), Arc::new(camera::Connections::default())));
+        let stream = Arc::new(Stream::new("123456", "hd"));
+        hub.streams
+            .lock()
+            .unwrap()
+            .insert("123456".to_string(), stream.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        tokio::spawn(accept_loop(listener, hub.clone(), cancel.clone()));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"SETUP rtsp://127.0.0.1/123456/trackID=1 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n")
+            .await
+            .unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 404);
+        assert_eq!(stream.connections.load(Ordering::Acquire), 0);
         cancel.cancel();
     }

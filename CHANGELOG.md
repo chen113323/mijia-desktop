@@ -1,5 +1,15 @@
 # 更新日志
 
+## 0.1.14 — 2027-01-02（fork）
+
+RTSP 音频原样透传（方案 A，不转码）：
+
+- **音频轨（trackID=1）**：RTSP owner 会话建立后向摄像头发送 `Operation::Listen { enabled: true }`，接收 `state:"audio"` 事件并作为第二轨转发；支持摄像头输出的 Opus（48 kHz，RFC 7587）、PCMA/PCMU（G.711，静态 PT 8/0）、PCM s16le（L16，动态 PT 98），负载字节原样透传。
+- **SDP / 协议多轨**：DESCRIBE 在视频参数就绪后最多等待 2 秒音频参数，有音频则追加 `m=audio ... a=control:trackID=1`，无音频（或镜像模式）回退纯视频 SDP；同一 Session 支持两次 SETUP（trackID=0/1），PLAY/PAUSE/TEARDOWN 同时管理两轨，`RTP-Info` 返回两段；音频轨 TCP 默认 interleaved 2-3，UDP 使用独立端口对与 RTCP 端口。
+- **RTP 时间戳与 RTCP**：音频时间戳按帧实际采样数推进（Opus TOC / G.711 字节数 / L16 样本数），实测 40 ms 帧稳定递增 1920 tick；每轨独立 SSRC、独立 RTCP Sender Report（PLAY 立即发 + 每 5 秒）。
+- **限制**：镜像模式（桌面预览占用摄像头）不转发音频，SDP 仅视频；不转码，盒子/播放器需支持 Opus 或 G.711；未实现 RTSP 鉴权。
+- **验证**：rtsp 单测 28 项（新增 5 项：音频 SDP/URI、透传打包与时间戳、双轨 TCP 会话、无音频拒绝、Opus TOC 解析）、全量库单测 934 项通过；实机 headless：ffmpeg 9.0.2 TCP/UDP 拉流 6 秒均识别 `Video: hevc 2560x1440` + `Audio: opus 48000 Hz`，退出码 0；UDP 探针确认音频 PT 97、独立 SSRC、分轨 SR 计数与 1920 tick 均匀时间戳。
+
 ## 0.1.13 — 2027-01-01（fork）
 
 依赖安全升级（cargo audit 发现的可直接修复项）：

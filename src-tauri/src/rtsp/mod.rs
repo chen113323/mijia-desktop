@@ -8,12 +8,15 @@
 //! mirror, and when RTSP owns the camera the app can attach as a mirror too.
 //! The TS chunks emitted as `media` events are demuxed back into Annex-B frames
 //! and packetized into RTP (RFC 6184 FU-A / RFC 7798) over the RTSP TCP
-//! connection (interleaved channels) or as UDP datagrams. No transcoding: the
-//! camera's own stream is forwarded as-is, so CPU cost stays low.
+//! connection (interleaved channels) or as UDP datagrams. When the camera
+//! provides audio, the session enables listening and forwards the camera's
+//! audio packets as a second RTP track (`trackID=1`, Opus / G.711 / L16
+//! passthrough). No transcoding: the camera's own streams are forwarded as-is,
+//! so CPU cost stays low.
 //!
 //! Module layout:
 //! - `protocol`: RTSP/1.0 request handling, SDP, per-connection session state
-//! - `rtp`: Annex-B splitting and H.264/H.265 RTP packetization
+//! - `rtp`: Annex-B splitting and H.264/H.265 + audio RTP packetization
 //! - `ts`: MPEG-TS demuxing of camera `media` chunks
 //!
 //! Logs go to stderr and `rtsp.log` with a `[rtsp]` prefix and never contain
@@ -53,11 +56,14 @@ pub mod desktop;
 mod tests;
 
 use protocol::handle_connection;
-use rtp::{split_annexb, Codec, CodecParameters, Frame};
+use rtp::{split_annexb, AudioCodec, AudioFrame, AudioParams, Codec, CodecParameters, Frame};
 use settings::{RtspSettings, RtspStore};
 use ts::Demux;
 
 const DESCRIBE_WAIT: Duration = Duration::from_secs(15);
+/// How long DESCRIBE waits for the camera's audio parameters (codec/rate) after
+/// the video parameters are ready. If nothing arrives the SDP stays video-only.
+const AUDIO_DESCRIBE_WAIT: Duration = Duration::from_secs(2);
 /// On-demand streaming: a camera session is closed after this long without any
 /// RTSP client attached.
 const IDLE_TTL: Duration = Duration::from_secs(60);
@@ -420,6 +426,17 @@ struct Stream {
     params: RwLock<Option<CodecParameters>>,
     params_ready: Notify,
     tx: broadcast::Sender<Arc<Frame>>,
+    /// Passthrough audio frames from the camera (trackID=1), when the camera
+    /// sends audio after the session enables listening.
+    audio_tx: broadcast::Sender<Arc<AudioFrame>>,
+    audio_params: RwLock<Option<AudioParams>>,
+    audio_params_ready: Notify,
+    /// Timestamp of the most recent audio frame, used for RTP-Info / RTCP SR.
+    audio_last_pts: AtomicU32,
+    /// (last camera timestamp in ms, last audio RTP timestamp) for clocking.
+    audio_clock: Mutex<Option<(u64, u32)>>,
+    /// Set by the session worker when it asks the camera to send audio.
+    audio_requested: AtomicBool,
     cancel: CancellationToken,
     subscribers: AtomicUsize,
     /// RTSP connections that currently hold a SETUP session on this stream.
@@ -436,12 +453,19 @@ struct Stream {
 impl Stream {
     fn new(did: &str, quality: &str) -> Self {
         let (tx, _) = broadcast::channel(64);
+        let (audio_tx, _) = broadcast::channel(64);
         Self {
             did: did.to_string(),
             quality: quality.to_string(),
             params: RwLock::new(None),
             params_ready: Notify::new(),
             tx,
+            audio_tx,
+            audio_params: RwLock::new(None),
+            audio_params_ready: Notify::new(),
+            audio_last_pts: AtomicU32::new(0),
+            audio_clock: Mutex::new(None),
+            audio_requested: AtomicBool::new(false),
             cancel: CancellationToken::new(),
             subscribers: AtomicUsize::new(0),
             connections: AtomicUsize::new(0),
@@ -579,6 +603,84 @@ impl Stream {
 
     fn current_params(&self) -> Option<CodecParameters> {
         self.params.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Forward one camera audio packet as-is (no transcoding). `timestamp_ms`
+    /// is the camera's millisecond timestamp; the RTP timestamp advances on the
+    /// codec's sample clock (48 kHz Opus, 8 kHz G.711, sample rate for L16).
+    fn publish_audio(&self, codec: AudioCodec, sample_rate: u32, timestamp_ms: u64, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        let clock = codec.rtp_clock(sample_rate);
+        let pts = {
+            let mut guard = self.audio_clock.lock().unwrap_or_else(|e| e.into_inner());
+            let pts = match *guard {
+                Some((last_ms, last_pts)) => {
+                    let step = match codec.frame_samples(&data) {
+                        Some(samples) if samples > 0 => u64::from(samples),
+                        _ => {
+                            let delta = timestamp_ms.saturating_sub(last_ms);
+                            if (1..=500).contains(&delta) {
+                                delta * u64::from(clock) / 1000
+                            } else {
+                                u64::from(clock / 50)
+                            }
+                        }
+                    };
+                    last_pts.wrapping_add(step as u32)
+                }
+                None => 0,
+            };
+            *guard = Some((timestamp_ms, pts));
+            pts
+        };
+        let params = AudioParams {
+            codec,
+            sample_rate,
+        };
+        {
+            let mut guard = self.audio_params.write().unwrap_or_else(|e| e.into_inner());
+            if *guard != Some(params) {
+                *guard = Some(params);
+                drop(guard);
+                self.audio_params_ready.notify_waiters();
+            }
+        }
+        *self.last_frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.audio_last_pts.store(pts, Ordering::Relaxed);
+        let _ = self.audio_tx.send(Arc::new(AudioFrame {
+            pts,
+            data,
+            codec,
+        }));
+    }
+
+    fn current_audio_params(&self) -> Option<AudioParams> {
+        *self.audio_params.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn audio_requested(&self) -> bool {
+        self.audio_requested.load(Ordering::Acquire)
+    }
+
+    /// Wait until the first audio frame reveals the codec and sample rate.
+    async fn wait_audio_params(&self, timeout: Duration) -> Option<AudioParams> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(params) = self.current_audio_params() {
+                return Some(params);
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return self.current_audio_params();
+            };
+            let notified = self.audio_params_ready.notified();
+            tokio::pin!(notified);
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(remaining.min(Duration::from_millis(50))) => {}
+            }
+        }
     }
 
     /// Wait until VPS/SPS/PPS (or SPS/PPS for H.264) are known from the first keyframe.
@@ -874,7 +976,9 @@ async fn run_session(
         return Err(AppError::new("unsupported", "设备不是摄像头", false));
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let sessions = camera::Sessions::default();
+    // Shared so a detached task can enable the camera's audio channel without
+    // blocking the video read loop.
+    let sessions = Arc::new(camera::Sessions::default());
     let ticket = sessions.begin();
     // If a desktop window already previews this camera, mirror its shared live
     // transport instead of opening a competing session to the device.
@@ -943,6 +1047,37 @@ async fn run_session(
         stream.quality,
         if mirrored { "mirror" } else { "owner" }
     ));
+    if !mirrored {
+        // Ask the camera for its audio stream. `Operation::Listen` answers when
+        // the first audio packet arrives (or fails after ~8s); run it in the
+        // background so video frames keep draining from the session queue.
+        stream.audio_requested.store(true, Ordering::Release);
+        let sessions = sessions.clone();
+        let home_id = home.id.clone();
+        let listen_did = did.clone();
+        let listen_session = session_id.clone();
+        tokio::spawn(async move {
+            match sessions
+                .command(
+                    &home_id,
+                    1,
+                    &listen_did,
+                    &listen_session,
+                    camera::media_control::Operation::Listen { enabled: true },
+                    None,
+                )
+                .await
+            {
+                Ok(_) => elog(format!("audio listen enabled did={}", mask(&listen_did))),
+                Err(error) => elog(format!(
+                    "audio listen unavailable did={}: [{}] {}",
+                    mask(&listen_did),
+                    error.kind,
+                    error.message
+                )),
+            }
+        });
+    }
     let mut demux = Demux::default();
     let outcome: Result<()> = 'session: loop {
         if cancel.is_cancelled() {
@@ -976,6 +1111,33 @@ async fn run_session(
                             format!("warn: {sync_errors} TS packets lost 0x47 sync")
                         });
                     }
+                }
+                "audio" => {
+                    let Some(data) = event.data.as_deref() else { continue };
+                    let Ok(payload) = STANDARD.decode(data) else {
+                        elog_throttled("audio-decode", Duration::from_secs(5), || {
+                            "warn: audio chunk base64 decode failed".to_string()
+                        });
+                        continue;
+                    };
+                    let codec = match event.codec {
+                        Some("opus") => AudioCodec::Opus,
+                        Some("pcma") => AudioCodec::Pcma,
+                        Some("pcmu") => AudioCodec::Pcmu,
+                        Some("pcm") => AudioCodec::Pcm,
+                        other => {
+                            elog_throttled("audio-codec", Duration::from_secs(30), || {
+                                format!("warn: unsupported camera audio codec {other:?}")
+                            });
+                            continue;
+                        }
+                    };
+                    let sample_rate = event.sample_rate.unwrap_or(match codec {
+                        AudioCodec::Opus => 48_000,
+                        AudioCodec::Pcma | AudioCodec::Pcmu | AudioCodec::Pcm => 8_000,
+                    });
+                    *produced = true;
+                    stream.publish_audio(codec, sample_rate, event.timestamp.unwrap_or(0), payload);
                 }
                 "error" => {
                     let error = event.error.unwrap_or_else(|| {
